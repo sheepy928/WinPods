@@ -435,12 +435,13 @@ fn stats_line(snap: &Snapshot, peak: f32, drop_test: bool) -> String {
         TimingProtocol::Ntp => format!("NTP requests={}", snap.timing_requests),
     };
     let mut line = format!(
-        "  {:>6.0}s {} pkts={} silence={} stalls={} trimmed={} retx={} anchors={} | {} | ring={:.0}ms peak={:.2}",
+        "  {:>6.0}s {} pkts={} silence={} stalls={} resyncs={} trimmed={} retx={} anchors={} | {} | ring={:.0}ms peak={:.2}",
         snap.uptime_s,
         snap.codec.as_str().to_ascii_uppercase(),
         snap.packets,
         snap.silence_packets,
         snap.stalls,
+        snap.resyncs,
         snap.frames_trimmed,
         snap.retransmitted,
         snap.anchors,

@@ -87,6 +87,10 @@ pub struct StreamStats {
     pub silence_packets: u64,
     pub frames_trimmed: u64,
     pub stalls: u64,
+    /// Times the audio had fallen so far behind the timeline while capture was
+    /// delivering (the PC stood still for a moment) that the gap was closed with
+    /// silence.
+    pub resyncs: u64,
     pub retransmit_requests: u64,
     pub retransmitted: u64,
     pub anchors: u64,
@@ -109,6 +113,7 @@ pub(crate) struct Counters {
     pub(crate) silence_packets: AtomicU64,
     pub(crate) frames_trimmed: AtomicU64,
     pub(crate) stalls: AtomicU64,
+    pub(crate) resyncs: AtomicU64,
     pub(crate) retransmit_requests: AtomicU64,
     pub(crate) retransmitted: AtomicU64,
     pub(crate) anchors: AtomicU64,
@@ -127,6 +132,7 @@ impl Counters {
             silence_packets: get(&self.silence_packets),
             frames_trimmed: get(&self.frames_trimmed),
             stalls: get(&self.stalls),
+            resyncs: get(&self.resyncs),
             retransmit_requests: get(&self.retransmit_requests),
             retransmitted: get(&self.retransmitted),
             anchors: get(&self.anchors),

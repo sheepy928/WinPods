@@ -276,6 +276,7 @@ impl StatsLog {
         let notable = |s: &runtime::StreamStats| {
             (
                 s.stalls,
+                s.resyncs,
                 s.frames_trimmed,
                 s.retransmit_requests,
                 s.retransmitted,
@@ -290,17 +291,18 @@ impl StatsLog {
     }
 }
 
-/// "12m 5s: 90661 packets, 120 silence, 3 pauses, 0 frames trimmed, 2/2 resent,
-/// 0 send errors, ring 4 ms".
+/// "12m 5s: 90661 packets, 120 silence, 3 pauses, 0 resyncs, 0 frames trimmed, 2/2
+/// resent, 0 send errors, ring 4 ms, rate -21.8 ppm".
 fn stats_summary(stats: &runtime::StreamStats, uptime: Duration) -> String {
     let secs = uptime.as_secs();
     format!(
-        "{}m {}s: {} packets, {} silence, {} pauses, {} frames trimmed, {}/{} resent, {} send errors, ring {:.0} ms, rate {:+.1} ppm",
+        "{}m {}s: {} packets, {} silence, {} pauses, {} resyncs, {} frames trimmed, {}/{} resent, {} send errors, ring {:.0} ms, rate {:+.1} ppm",
         secs / 60,
         secs % 60,
         stats.packets,
         stats.silence_packets,
         stats.stalls,
+        stats.resyncs,
         stats.frames_trimmed,
         stats.retransmitted,
         stats.retransmit_requests,
@@ -1152,6 +1154,7 @@ impl Engine {
             snap.silence_packets = stats.silence_packets;
             snap.frames_trimmed = stats.frames_trimmed;
             snap.stalls = stats.stalls;
+            snap.resyncs = stats.resyncs;
             snap.retransmit_requests = stats.retransmit_requests;
             snap.retransmitted = stats.retransmitted;
             snap.anchors = stats.anchors;
@@ -1682,12 +1685,17 @@ mod tests {
         stats.retransmit_requests = 2;
         stats.retransmitted = 2;
         assert!(log.due(&stats, at(4)), "resends are logged");
+        stats.resyncs = 1;
+        assert!(
+            log.due(&stats, at(5)),
+            "a jump back onto the timeline is logged"
+        );
 
         stats.ring_frames = 176;
         stats.rate_adjust_ppb = -21_840;
         assert_eq!(
             stats_summary(&stats, Duration::from_secs(725)),
-            "12m 5s: 7500 packets, 9000 silence, 1 pauses, 0 frames trimmed, 2/2 resent, 0 send errors, ring 4 ms, rate -21.8 ppm"
+            "12m 5s: 7500 packets, 9000 silence, 1 pauses, 1 resyncs, 0 frames trimmed, 2/2 resent, 0 send errors, ring 4 ms, rate -21.8 ppm"
         );
     }
 

@@ -172,6 +172,9 @@ pub struct Snapshot {
     pub silence_packets: u64,
     pub frames_trimmed: u64,
     pub stalls: u64,
+    /// Times the audio was put back on the timeline with a jump (after the PC stood
+    /// still for a moment).
+    pub resyncs: u64,
     pub retransmit_requests: u64,
     pub retransmitted: u64,
     pub anchors: u64,

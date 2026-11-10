@@ -26,6 +26,21 @@
 //! producing audio; it keeps the RTP timeline continuous. Audio that piles up during
 //! a capture hiccup would add the hiccup to the latency for good, so as much of it
 //! as was padded with silence is dropped when capture resumes.
+//!
+//! Audio can also fall behind the timeline while capture keeps delivering. When the
+//! whole PC stops for a moment (Windows writing a live kernel dump halts everything
+//! for most of a second), the receiver's clock runs on, the audio of that time is
+//! never captured, and afterwards capture and sender carry on as if nothing had
+//! happened, most of a second late. The receiver discards late audio and the servo
+//! regains a millisecond per second at best, so the sender jumps instead
+//! ([`TrailWatch`]): once the audio has trailed by `resync` (what the receiver's
+//! buffer can hide, at least 100 ms) for 200 ms without a break, the gap is filled
+//! with silence as after a stall, and no audio goes out until the silence has reached
+//! the timeline. That decision reads the timeline at the lowest clock offset of the
+//! last ten seconds: the PTP estimate at times reads tens of milliseconds high for a
+//! few seconds (one badly stamped Sync stays the maximum of its 4 s window), which
+//! must not cost a jump. More than ten seconds behind (the PC slept, or the master's
+//! clock was replaced), the sender ends the stream and the engine reconnects.
 
 use std::net::UdpSocket;
 use std::sync::atomic::Ordering;
@@ -57,6 +72,15 @@ pub const NORMAL_BACKLOG_MS: usize = 30;
 pub const POLL_INTERVAL: Duration = Duration::from_millis(4);
 /// The sender gives up after this many failed socket sends (like the Python sender).
 pub const MAX_SEND_ERRORS: u64 = 50;
+/// Audio trailing the timeline by less than this is never closed with a jump, however
+/// short the latency: capture bursts and clock noise stay far below it.
+pub const RESYNC_MIN_MS: i64 = 100;
+/// How long the audio must trail without a break before the jump.
+pub const RESYNC_HOLD: Duration = Duration::from_millis(200);
+/// Audio trailing by more than this (frames) ends the stream.
+pub const MAX_BEHIND_FRAMES: f64 = 10.0 * SAMPLE_RATE as f64;
+/// Seconds of clock offsets [`OffsetFloor`] looks back over (the current one included).
+pub const FLOOR_WINDOW_S: usize = 10;
 
 /// When silence is inserted and how much late audio is trimmed, derived from the
 /// stream latency and the receiver's render time.
@@ -71,6 +95,10 @@ pub struct StallPolicy {
     pub stall_ns: u64,
     /// One packet plus 30 ms, in frames: ring content kept after a stall.
     pub normal_backlog_frames: usize,
+    /// `max(latency − render − 5, 100)` ms in frames: audio that trails the timeline
+    /// by this much while capture is delivering is late at the receiver and too far
+    /// off for the servo; the gap is closed with silence instead.
+    pub resync_frames: f64,
 }
 
 impl StallPolicy {
@@ -79,13 +107,118 @@ impl StallPolicy {
         let render_ms = render_ms.filter(|&r| r > 0).unwrap_or(DEFAULT_RENDER_MS);
         let slack = (i64::from(latency_ms) - i64::from(render_ms) - SAFETY_MS).clamp(5, 250);
         let slack_ms = slack as u32;
+        let resync_ms =
+            (i64::from(latency_ms) - i64::from(render_ms) - SAFETY_MS).max(RESYNC_MIN_MS);
         Self {
             slack_ms,
             slack_frames: f64::from(slack_ms * SAMPLE_RATE) / 1000.0,
             stall_ns: u64::from(slack_ms.max(MIN_STALL_MS)) * 1_000_000,
             normal_backlog_frames: FRAMES_PER_PACKET
                 + NORMAL_BACKLOG_MS * SAMPLE_RATE as usize / 1000,
+            resync_frames: resync_ms as f64 * f64::from(SAMPLE_RATE) / 1000.0,
         }
+    }
+}
+
+/// The lowest offset of the master clock from `rt::mono_ns()` (master − local, ns)
+/// seen in the last [`FLOOR_WINDOW_S`] seconds.
+///
+/// The followed PTP clock's offset is the largest `T1 − t2` of a 4 s window, so one
+/// Sync the master stamped late lifts it (77 ms at worst in eleven days with a
+/// HomePod) until that sample leaves the window, 4–6 s later; the timeline then reads
+/// that much too far ahead. The lowest reading of a longer window does not follow
+/// such an excursion, and it follows a drop at once, so it never puts the timeline
+/// further ahead than the current estimate does.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct OffsetFloor {
+    /// Lowest offset of each second; `i64::MAX` = no reading that second.
+    slots: [i64; FLOOR_WINDOW_S],
+    /// The second (of `rt::mono_ns()`) of the newest reading.
+    newest: u64,
+}
+
+impl OffsetFloor {
+    pub(crate) const fn new() -> Self {
+        Self {
+            slots: [i64::MAX; FLOOR_WINDOW_S],
+            newest: 0,
+        }
+    }
+
+    /// Add the reading `offset_ns` taken at `t_ns`; returns the lowest of the window
+    /// (never above `offset_ns`). Readings older than the window are forgotten, all
+    /// of them after a gap that long (the PC slept).
+    pub(crate) fn update(&mut self, t_ns: u64, offset_ns: i64) -> i64 {
+        let n = FLOOR_WINDOW_S as u64;
+        let second = t_ns / 1_000_000_000;
+        if second > self.newest {
+            for k in 1..=(second - self.newest).min(n) {
+                self.slots[((self.newest + k) % n) as usize] = i64::MAX;
+            }
+            self.newest = second;
+        }
+        let slot = &mut self.slots[(second % n) as usize];
+        *slot = (*slot).min(offset_ns);
+        self.slots.iter().copied().fold(offset_ns, i64::min)
+    }
+}
+
+/// What a loop pass does about audio that trails the timeline.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Trail {
+    /// On the timeline, or near enough for the receiver's buffer and the servo.
+    Fine,
+    /// Too far behind for too long: fill the gap with silence now.
+    Resync,
+    /// So far behind (frames) that the stream is not worth continuing.
+    Lost(f64),
+}
+
+/// Watches how far the sent audio trails the timeline (see the module docs).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TrailWatch {
+    floor: OffsetFloor,
+    /// `rt::mono_ns()` since when the audio has trailed by the resync distance.
+    since: Option<u64>,
+}
+
+impl TrailWatch {
+    pub(crate) const fn new() -> Self {
+        Self {
+            floor: OffsetFloor::new(),
+            since: None,
+        }
+    }
+
+    /// One loop pass at `rt::mono_ns()` value `now_ns`, where the master clock reads
+    /// `master_ns` and `rtptime` is the head of everything sent. `in_stall`: silence
+    /// is already being filled up to the timeline.
+    pub(crate) fn check(
+        &mut self,
+        now_ns: u64,
+        master_ns: u64,
+        timeline: &Timeline,
+        rtptime: u64,
+        in_stall: bool,
+        resync_frames: f64,
+    ) -> Trail {
+        let floor = self
+            .floor
+            .update(now_ns, master_ns.wrapping_sub(now_ns) as i64);
+        let behind = timeline.head_at(now_ns.wrapping_add(floor as u64)) - rtptime as f64;
+        if behind > MAX_BEHIND_FRAMES {
+            return Trail::Lost(behind);
+        }
+        if in_stall || behind < resync_frames {
+            self.since = None;
+            return Trail::Fine;
+        }
+        let since = *self.since.get_or_insert(now_ns);
+        if now_ns.saturating_sub(since) < RESYNC_HOLD.as_nanos() as u64 {
+            return Trail::Fine;
+        }
+        self.since = None;
+        Trail::Resync
     }
 }
 
@@ -115,6 +248,7 @@ pub(crate) struct Sender {
     timeline: Timeline,
     clock: AnchorClock,
     servo: RateServo,
+    watch: TrailWatch,
     policy: StallPolicy,
     drop_every: u64,
     built: u64,
@@ -141,6 +275,7 @@ impl Sender {
             timeline,
             clock,
             servo: RateServo::new(1.0),
+            watch: TrailWatch::new(),
             policy: config.policy,
             drop_every: u64::from(config.drop_every),
             built: 0,
@@ -163,7 +298,14 @@ impl Sender {
         let Some(target) = self.target(now) else {
             return;
         };
-        let ratio = self.servo.update(now, self.rtptime as f64 - target);
+        let ahead = self.rtptime as f64 - target;
+        if -ahead >= self.policy.resync_frames {
+            // Too far behind for the rate to close: the loop jumps instead (or the
+            // clock estimate is off for a moment). Keep what was learned.
+            self.servo.hold();
+            return;
+        }
+        let ratio = self.servo.update(now, ahead);
         ring.set_rate_ratio(ratio);
         shared
             .stats
@@ -230,6 +372,8 @@ impl Sender {
         let silence = [[0i16; 2]; FRAMES_PER_PACKET];
         let mut frames = [[0i16; 2]; FRAMES_PER_PACKET];
         let mut in_stall = false;
+        // In a stall whose silence has not reached the timeline yet.
+        let mut catching_up = false;
         let mut debt = 0usize; // frames of silence inserted during the current stall
         let stats = &shared.stats;
         // Start from what the previous stream on this ring learned about the clocks.
@@ -240,8 +384,9 @@ impl Sender {
                 return Ok(());
             }
 
-            // Send every complete packet the capture has committed.
-            while consumer.pop_exact(&mut frames) {
+            // Send every complete packet the capture has committed; not while silence
+            // is still closing a gap, where the audio would be as late as the gap.
+            while !catching_up && consumer.pop_exact(&mut frames) {
                 if in_stall {
                     in_stall = false;
                     let excess = consumer
@@ -269,7 +414,8 @@ impl Sender {
             // master time there is no timeline to fill; the control thread ends the
             // stream if that lasts.)
             let now = mono_ns();
-            let target = self.target(now).unwrap_or(f64::NEG_INFINITY);
+            let master = self.clock.master_ns(now);
+            let target = master.map_or(f64::NEG_INFINITY, |m| self.timeline.head_at(m));
             let last_write = ring.last_write_ns();
             let quiet = if last_write == 0 {
                 u64::MAX
@@ -281,6 +427,28 @@ impl Sender {
                 in_stall = true;
                 stats.stalls.fetch_add(1, Ordering::Relaxed);
                 self.servo.hold();
+            }
+            // Capture is delivering, but the audio trails the timeline (the PC stood
+            // still for a moment): jump back onto it, or give the stream up.
+            if let Some(master) = master {
+                let resync = policy.resync_frames;
+                match self
+                    .watch
+                    .check(now, master, &self.timeline, self.rtptime, in_stall, resync)
+                {
+                    Trail::Fine => {}
+                    Trail::Resync => {
+                        in_stall = true;
+                        stats.resyncs.fetch_add(1, Ordering::Relaxed);
+                        self.servo.hold();
+                    }
+                    Trail::Lost(behind) => {
+                        return Err(format!(
+                            "sender failed: the audio fell {:.0} s behind the speaker's clock",
+                            behind / f64::from(SAMPLE_RATE)
+                        ));
+                    }
+                }
             }
             if in_stall {
                 // The sound ended part-way through a packet (or a short write came in
@@ -308,6 +476,7 @@ impl Sender {
                     burst += 1;
                 }
             }
+            catching_up = in_stall && (self.rtptime + FRAMES_PER_PACKET as u64) as f64 <= target;
 
             timer
                 .arm(POLL_INTERVAL)
@@ -347,5 +516,213 @@ mod tests {
         let p = StallPolicy::new(250, Some(69));
         assert_eq!(p.slack_ms, 176);
         assert_eq!(p.stall_ns, 176_000_000);
+    }
+
+    #[test]
+    fn the_resync_distance_is_the_receivers_headroom_but_at_least_100_ms() {
+        assert_eq!(StallPolicy::new(100, Some(69)).resync_frames, 4410.0);
+        assert_eq!(StallPolicy::new(75, None).resync_frames, 4410.0);
+        assert_eq!(StallPolicy::new(250, Some(69)).resync_frames, 7761.6);
+        // Not capped like the slack: at long latencies the receiver hides more.
+        assert_eq!(StallPolicy::new(2000, Some(69)).resync_frames, 84936.6);
+    }
+
+    const S: u64 = 1_000_000_000;
+    const MS: u64 = 1_000_000;
+    /// Master − local, like a PTP master that has been up for a while.
+    const OFFSET: u64 = 1_000_000_000_000_000;
+
+    /// Readings every 4 ms from `from_ns` up to (not including) `to_ns`; returns the
+    /// floor after each.
+    fn readings(floor: &mut OffsetFloor, from_ns: u64, to_ns: u64, offset: i64) -> Vec<i64> {
+        (from_ns..to_ns)
+            .step_by(4 * MS as usize)
+            .map(|t| floor.update(t, offset))
+            .collect()
+    }
+
+    #[test]
+    fn offset_floor_does_not_follow_a_reading_that_is_high_for_a_few_seconds() {
+        let base = OFFSET as i64;
+        let high = base + 77 * MS as i64;
+        let mut floor = OffsetFloor::new();
+        assert!(
+            readings(&mut floor, 100 * S, 110 * S, base)
+                .iter()
+                .all(|&f| f == base)
+        );
+        // One late Sync: the estimate is 77 ms high until it leaves the PTP window.
+        let during = readings(&mut floor, 110 * S, 110 * S + 6300 * MS, high);
+        assert!(during.iter().all(|&f| f == base), "{during:?}");
+        let after = readings(&mut floor, 110 * S + 6300 * MS, 130 * S, base);
+        assert!(after.iter().all(|&f| f == base));
+    }
+
+    #[test]
+    fn offset_floor_follows_a_drop_at_once_and_keeps_it_for_the_window() {
+        let base = OFFSET as i64;
+        let low = base - 3 * MS as i64;
+        let mut floor = OffsetFloor::new();
+        readings(&mut floor, 100 * S, 120 * S + 500 * MS, base);
+        assert_eq!(floor.update(120 * S + 500 * MS, low), low);
+        let kept = readings(&mut floor, 120 * S + 504 * MS, 130 * S, base);
+        assert!(kept.iter().all(|&f| f == low));
+        // Second 120 has left the ten-second window.
+        assert_eq!(floor.update(130 * S, base), base);
+    }
+
+    #[test]
+    fn offset_floor_takes_a_lasting_rise_once_the_old_readings_are_gone() {
+        let base = OFFSET as i64;
+        let high = base + 300 * MS as i64;
+        let mut floor = OffsetFloor::new();
+        readings(&mut floor, 100 * S, 103 * S, base);
+        let held = readings(&mut floor, 103 * S, 112 * S, high);
+        assert!(held.iter().all(|&f| f == base));
+        assert_eq!(floor.update(112 * S, high), high);
+    }
+
+    #[test]
+    fn offset_floor_forgets_everything_after_a_long_gap() {
+        let base = OFFSET as i64;
+        let mut floor = OffsetFloor::new();
+        readings(&mut floor, 100 * S, 105 * S, base);
+        // The PC slept: nothing for eleven seconds.
+        assert_eq!(
+            floor.update(116 * S, base + 40 * MS as i64),
+            base + 40 * MS as i64
+        );
+        // The very first reading of a stream stands alone, too.
+        assert_eq!(OffsetFloor::new().update(500 * MS, base), base);
+    }
+
+    /// A stream at 75 ms latency that started at local time `T0`, with a clock offset
+    /// of exactly [`OFFSET`].
+    struct Rig {
+        watch: TrailWatch,
+        timeline: Timeline,
+        resync_frames: f64,
+    }
+
+    const T0: u64 = 100 * S;
+
+    impl Rig {
+        fn new() -> Self {
+            Self {
+                watch: TrailWatch::new(),
+                timeline: Timeline::new(T0 + OFFSET, 3308),
+                resync_frames: StallPolicy::new(75, Some(69)).resync_frames,
+            }
+        }
+
+        /// One loop pass `ms` after the stream started: the clock estimate reads
+        /// `high_ms` too high, and the sent audio trails the true timeline by
+        /// `behind_ms`.
+        fn pass(&mut self, ms: u64, high_ms: u64, behind_ms: f64, in_stall: bool) -> Trail {
+            let now = T0 + ms * MS;
+            let on_time = self.timeline.head_at(now + OFFSET);
+            let rtptime = (on_time - behind_ms * 44.1) as u64;
+            let master = now + OFFSET + high_ms * MS;
+            self.watch.check(
+                now,
+                master,
+                &self.timeline,
+                rtptime,
+                in_stall,
+                self.resync_frames,
+            )
+        }
+    }
+
+    #[test]
+    fn audio_near_the_timeline_is_left_alone() {
+        let mut rig = Rig::new();
+        for ms in (20_000..25_000).step_by(4) {
+            // A capture burst late, on time, a kept backlog ahead; 90 ms behind is
+            // still the servo's business.
+            let behind_ms = [22.0, 0.0, -38.0, 90.0][(ms / 4 % 4) as usize];
+            assert_eq!(rig.pass(ms, 0, behind_ms, false), Trail::Fine, "{ms}");
+        }
+    }
+
+    #[test]
+    fn a_lasting_shortfall_is_closed_once_after_the_hold() {
+        let mut rig = Rig::new();
+        for ms in (0..20_000).step_by(4) {
+            assert_eq!(rig.pass(ms, 0, 3.0, false), Trail::Fine);
+        }
+        // The PC stood still for 700 ms; capture and sender carry on that far behind.
+        for ms in (20_000..20_200).step_by(4) {
+            assert_eq!(rig.pass(ms, 0, 700.0, false), Trail::Fine, "{ms}");
+        }
+        assert_eq!(rig.pass(20_200, 0, 700.0, false), Trail::Resync);
+        // The sender is now filling the gap with silence, then back on the timeline.
+        assert_eq!(rig.pass(20_204, 0, 570.0, true), Trail::Fine);
+        assert_eq!(rig.pass(20_208, 0, 440.0, true), Trail::Fine);
+        for ms in (20_212..22_000).step_by(4) {
+            assert_eq!(rig.pass(ms, 0, -30.0, false), Trail::Fine, "{ms}");
+        }
+        // The second dump of the pair, 35 s later, gets a hold of its own.
+        for ms in (55_000..55_200).step_by(4) {
+            assert_eq!(rig.pass(ms, 0, 650.0, false), Trail::Fine, "{ms}");
+        }
+        assert_eq!(rig.pass(55_200, 0, 650.0, false), Trail::Resync);
+    }
+
+    #[test]
+    fn a_shortfall_that_ends_within_the_hold_starts_the_hold_afresh() {
+        let mut rig = Rig::new();
+        // Only this process was held up: capture delivers the missing audio in one go.
+        for ms in (20_000..20_150).step_by(4) {
+            assert_eq!(rig.pass(ms, 0, 300.0, false), Trail::Fine, "{ms}");
+        }
+        assert_eq!(rig.pass(20_152, 0, 4.0, false), Trail::Fine);
+        for ms in (20_156..20_356).step_by(4) {
+            assert_eq!(rig.pass(ms, 0, 300.0, false), Trail::Fine, "{ms}");
+        }
+        assert_eq!(rig.pass(20_356, 0, 300.0, false), Trail::Resync);
+    }
+
+    #[test]
+    fn a_clock_estimate_that_reads_high_for_seconds_costs_no_jump() {
+        let mut rig = Rig::new();
+        for ms in (0..40_000).step_by(4) {
+            // 300 ms high for 6.3 s: far above the resync distance when taken at
+            // face value.
+            let high_ms = if (30_000..36_300).contains(&ms) {
+                300
+            } else {
+                0
+            };
+            assert_eq!(rig.pass(ms, high_ms, 5.0, false), Trail::Fine, "{ms}");
+        }
+    }
+
+    #[test]
+    fn a_lasting_step_of_the_clock_is_followed_after_the_window() {
+        let mut rig = Rig::new();
+        for ms in (0..30_000).step_by(4) {
+            assert_eq!(rig.pass(ms, 0, 5.0, false), Trail::Fine);
+        }
+        // The master's clock really moved 300 ms ahead: the audio is that late now.
+        let jump = (30_000..45_000)
+            .step_by(4)
+            .find(|&ms| rig.pass(ms, 300, 5.0, false) == Trail::Resync)
+            .expect("the step is taken in the end");
+        assert!((39_000..=40_300).contains(&jump), "resync at {jump} ms");
+    }
+
+    #[test]
+    fn audio_more_than_ten_seconds_behind_is_given_up() {
+        let mut rig = Rig::new();
+        assert_eq!(rig.pass(20_000, 0, 9_000.0, false), Trail::Fine);
+        for in_stall in [false, true] {
+            match rig.pass(20_004, 0, 11_000.0, in_stall) {
+                Trail::Lost(behind) => {
+                    assert!((behind / 44_100.0 - 11.0).abs() < 0.01, "{behind}");
+                }
+                other => panic!("in_stall {in_stall}: {other:?}"),
+            }
+        }
     }
 }

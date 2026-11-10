@@ -697,6 +697,153 @@ fn late_audio_after_a_hiccup_is_trimmed() {
     );
 }
 
+/// The PC stood still for a moment (Windows froze it to write a live kernel dump).
+/// Afterwards capture delivers again, so there is no pause to fill, but everything
+/// sent is as late as the freeze was long, and the receiver plays none of it. A
+/// trickle of frames stands in for the freeze: the clock runs on, almost no audio
+/// comes in, and capture is never quiet for 40 ms. The sender gives it 200 ms, then
+/// closes the gap with silence once and carries on with the audio on the timeline.
+#[test]
+fn audio_that_trails_the_timeline_while_capture_delivers_is_put_back_on_it() {
+    let _serial = serial();
+    let rx = MockReceiver::new();
+    let params = rx.params(Codec::Alac, 100); // jumps when 100 ms behind
+    let (mut feeder, consumer) = new_ring();
+    let (handle, _) = start_stream(&params, consumer, ptp_options());
+
+    feeder.feed(Duration::from_millis(500), &[5]);
+    let frozen_at = mono_ns();
+    while mono_ns() - frozen_at < 250 * MS {
+        feeder.push(1);
+        thread::sleep(Duration::from_millis(2));
+    }
+    feeder.feed(Duration::from_millis(800), &[5]);
+    let (stats, _) = stop(handle);
+
+    let packets = rx.audio(Codec::Alac);
+    assert_continuous(&packets, &params);
+    assert_eq!(packets.len() as u64, stats.packets);
+    assert_eq!(stats.resyncs, 1, "{stats:?}");
+    assert_eq!(stats.stalls, 0, "{stats:?}");
+
+    // One block of silence, as long as the audio was behind (about 250 ms).
+    let first = packets
+        .iter()
+        .position(AudioPacket::is_silence)
+        .expect("silence was inserted");
+    let resumed = packets
+        .iter()
+        .rposition(AudioPacket::is_silence)
+        .map(|i| i + 1)
+        .unwrap();
+    assert!(packets[first..resumed].iter().all(AudioPacket::is_silence));
+    let silent = (resumed - first) as u64;
+    assert_eq!(silent, stats.silence_packets, "{stats:?}");
+    assert!((26..=40).contains(&silent), "{silent} silence packets");
+
+    // Frames the head is ahead of the clock right after packet `k` arrived.
+    let ahead = |k: usize| {
+        let nominal = params.first_ts as f64
+            + (packets[k].arrival - stats.started_ns) as f64 * 44_100.0 / 1e9;
+        packets[k].head_after(k, params.first_ts) as f64 - nominal
+    };
+    // It waited 200 ms from the moment the audio was 100 ms behind...
+    let waited = packets[first].arrival - frozen_at;
+    println!(
+        "resync: {silent} silence packets {:.0} ms after the freeze began, {:.0} ms \
+         behind before, {:+.0} ms right after, {:+.0} ms at the end, rate {:+.1} ppm",
+        waited as f64 / 1e6,
+        -ahead(first - 1) / 44.1,
+        ahead(resumed) / 44.1,
+        ahead(packets.len() - 1) / 44.1,
+        stats.rate_adjust_ppb as f64 / 1e3,
+    );
+    assert!(
+        (270 * MS..450 * MS).contains(&waited),
+        "silence {waited} ns after the freeze began"
+    );
+    // ...sending the audio it had, late, in the meantime...
+    assert!(resumed < packets.len() - 60, "audio resumed at {resumed}");
+    assert!(ahead(first - 1) < -8000.0, "{} frames", ahead(first - 1));
+    // ...and from then on the audio is on the timeline (the audio that arrived
+    // during the jump goes out right after it, so the head is a little ahead).
+    for k in resumed..packets.len() {
+        assert!(ahead(k).abs() < 2500.0, "packet {k}: {} frames", ahead(k));
+    }
+    // The jump did the work: the rate was not turned up to chase the gap.
+    assert!(stats.rate_adjust_ppb.abs() < 500_000, "{stats:?}");
+
+    // Nothing captured is lost before the jump; after it the audio carries on where
+    // it stopped, less whatever backlog was trimmed.
+    for (k, packet) in packets[..first].iter().enumerate() {
+        let start = (k * FRAMES_PER_PACKET) as u64;
+        assert_signal(&packet.frames, start, &format!("packet {k}"));
+    }
+    let sent_before = (first * FRAMES_PER_PACKET) as u64;
+    for (k, packet) in packets[resumed..].iter().enumerate() {
+        let trimmed = if k == 0 { 0 } else { stats.frames_trimmed };
+        let start = sent_before + (k * FRAMES_PER_PACKET) as u64 + trimmed;
+        assert_signal(&packet.frames, start, &format!("packet {k} after the jump"));
+    }
+}
+
+/// A Sync that was stamped late makes the clock estimate read high until it leaves
+/// the 4 s window (seen with the HomePod: up to 77 ms for 4–6 s). The audio is not
+/// behind then, so nothing may be jumped over and the rate must not chase it.
+#[test]
+fn a_clock_estimate_that_reads_high_for_a_while_costs_no_silence() {
+    let _serial = serial();
+    let rx = MockReceiver::new();
+    let params = rx.params(Codec::Alac, 100);
+    let (mut feeder, consumer) = new_ring();
+    let mut tracker = PtpTracker::new();
+    tracker.follow(LOCAL, Some(CLOCK_ID), mono_ns());
+    let mut seq = 0;
+    // A Sync from the master, stamped `high_ns` too late.
+    let mut sync = |tracker: &mut PtpTracker, high_ns: u64| {
+        seq += 1;
+        let t2 = mono_ns();
+        let origin = t2 + PTP_OFFSET_NS + high_ns;
+        let message = ptp_message(MSG_SYNC, seq, CLOCK_ID, false, origin);
+        assert!(tracker.on_datagram(&message, LOCAL, t2));
+    };
+    sync(&mut tracker, 0);
+    let options = RuntimeOptions {
+        ptp: Some(tracker.clock().clone()),
+        ..Default::default()
+    };
+    let (handle, _) = start_stream(&params, consumer, options);
+
+    feeder.feed(Duration::from_millis(400), &[5]);
+    sync(&mut tracker, 300 * MS);
+    for _ in 0..12 {
+        feeder.feed(Duration::from_millis(125), &[5]);
+        sync(&mut tracker, 0);
+    }
+    let high_ns = tracker.offset_ns().unwrap() - PTP_OFFSET_NS as f64;
+    let (stats, _) = stop(handle);
+
+    // The estimate was 300 ms high to the end: three times the jump distance, for
+    // seven times as long as the sender waits before it jumps.
+    assert!(high_ns > 299e6, "estimate {high_ns} ns high");
+    println!(
+        "high clock estimate: rate {:+.1} ppm",
+        stats.rate_adjust_ppb as f64 / 1e3
+    );
+    assert_eq!(stats.resyncs, 0, "{stats:?}");
+    assert_eq!(stats.stalls, 0, "{stats:?}");
+    assert_eq!(stats.silence_packets, 0, "{stats:?}");
+    assert_eq!(stats.frames_trimmed, 0, "{stats:?}");
+    assert!(stats.rate_adjust_ppb.abs() < 200_000, "{stats:?}");
+    let packets = rx.audio(Codec::Alac);
+    assert_continuous(&packets, &params);
+    assert!(packets.len() > 220, "only {} packets", packets.len());
+    for (k, packet) in packets.iter().enumerate() {
+        let start = (k * FRAMES_PER_PACKET) as u64;
+        assert_signal(&packet.frames, start, &format!("packet {k}"));
+    }
+}
+
 #[test]
 fn retransmit_request_is_answered_from_the_backlog() {
     let _serial = serial();
