@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use winpods_airplay::types::{DEFAULT_RENDER_MS, MAX_LATENCY_MS, MIN_LATENCY_MS};
+use winpods_app::schedule::{self, Schedule};
 use winpods_engine::{
     CaptureSelection, Codec, DeviceInfo, DeviceKind, ScanResult, ScanState, Snapshot, State,
     TimingProtocol,
@@ -719,6 +720,37 @@ pub fn format_ago(now_unix: u64, then_unix: u64) -> String {
     }
 }
 
+/// What the schedule does next, for the line under the status pill: "Turns off at
+/// 00:00" while a connection is wanted, "Turns on at 07:00" while it is not. Empty when
+/// that time is not scheduled.
+pub fn schedule_note(schedule: Schedule, wants: bool) -> String {
+    match (wants, schedule.off, schedule.on) {
+        (true, Some(off), _) => format!("Turns off at {}", schedule::format_time(off)),
+        (false, _, Some(on)) => format!("Turns on at {}", schedule::format_time(on)),
+        _ => String::new(),
+    }
+}
+
+/// What a time typed into a schedule box becomes: the text the box then shows
+/// ("HH:MM") and whether it differs from the saved time. Text that is not a time of
+/// day puts the saved time back.
+pub fn accepted_time(text: &str, saved_minute: u16) -> (String, bool) {
+    let minute = schedule::parse_time(text).unwrap_or(saved_minute);
+    (schedule::format_time(minute), minute != saved_minute)
+}
+
+/// Whether WinPods connects when it starts. "Connect automatically" does not connect
+/// in the off part of a scheduled day (the on time does that later); a stream that was
+/// running before a self-update resumes whatever the settings say.
+pub fn connect_at_start(
+    auto_connect: bool,
+    resume: bool,
+    has_address: bool,
+    off_by_schedule: bool,
+) -> bool {
+    has_address && (resume || (auto_connect && !off_by_schedule))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1316,6 +1348,56 @@ mod tests {
         assert_eq!(format_ago(200_000, 100_000), "1 day ago");
         assert_eq!(format_ago(1_000_000, 100_000), "10 days ago");
         assert_eq!(format_ago(5, 10), "just now");
+    }
+
+    #[test]
+    fn the_schedule_note_names_the_next_switch() {
+        let both = Schedule {
+            off: Some(0),
+            on: Some(7 * 60),
+        };
+        assert_eq!(schedule_note(both, true), "Turns off at 00:00");
+        assert_eq!(schedule_note(both, false), "Turns on at 07:00");
+        let off_only = Schedule {
+            off: Some(23 * 60 + 30),
+            on: None,
+        };
+        assert_eq!(schedule_note(off_only, true), "Turns off at 23:30");
+        assert_eq!(schedule_note(off_only, false), "");
+        let on_only = Schedule {
+            off: None,
+            on: Some(6 * 60 + 5),
+        };
+        assert_eq!(schedule_note(on_only, true), "");
+        assert_eq!(schedule_note(on_only, false), "Turns on at 06:05");
+        assert_eq!(schedule_note(Schedule::default(), true), "");
+        assert_eq!(schedule_note(Schedule::default(), false), "");
+    }
+
+    #[test]
+    fn typed_times_are_tidied_and_nonsense_is_put_back() {
+        assert_eq!(accepted_time("7", 0), ("07:00".to_string(), true));
+        assert_eq!(accepted_time("11:30 pm", 0), ("23:30".to_string(), true));
+        // The same time typed another way changes nothing.
+        assert_eq!(accepted_time("0:00", 0), ("00:00".to_string(), false));
+        assert_eq!(accepted_time("12am", 0), ("00:00".to_string(), false));
+        // Not a time: the saved one comes back.
+        assert_eq!(accepted_time("", 420), ("07:00".to_string(), false));
+        assert_eq!(accepted_time("25:00", 420), ("07:00".to_string(), false));
+        assert_eq!(accepted_time("soon", 420), ("07:00".to_string(), false));
+    }
+
+    #[test]
+    fn starting_in_the_off_part_of_the_day_does_not_connect() {
+        // (auto_connect, resume, has_address, off_by_schedule)
+        assert!(connect_at_start(true, false, true, false));
+        assert!(!connect_at_start(true, false, true, true));
+        assert!(!connect_at_start(false, false, true, false));
+        // A stream that ran before a self-update resumes, also at night.
+        assert!(connect_at_start(false, true, true, false));
+        assert!(connect_at_start(true, true, true, true));
+        // Never without a speaker address.
+        assert!(!connect_at_start(true, true, false, false));
     }
 
     #[test]

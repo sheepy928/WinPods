@@ -35,6 +35,7 @@ use slint::{
     CloseRequestResponse, ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel,
 };
 use winpods_app::Config;
+use winpods_app::schedule::{self, Schedule};
 use winpods_app::single_instance::InstanceGuard;
 use winpods_app::updater::{Release, UpdateError, Updater};
 use winpods_engine::{
@@ -453,6 +454,8 @@ struct UiState {
     last_maintain: Instant,
     last_toggle: Option<Instant>,
     update: UpdateUi,
+    /// The daily off/on times and how far the clock has been followed.
+    schedule: schedule::Watch,
 }
 
 struct Controller {
@@ -586,6 +589,11 @@ impl Controller {
             update.available = Some(release);
         }
 
+        let schedule = schedule::Watch::new(
+            Schedule::from_config(&config),
+            schedule::local_minutes_now(),
+        );
+
         let controller = Rc::new(Controller {
             window,
             engine: ctx.engine,
@@ -608,6 +616,7 @@ impl Controller {
                 last_maintain: now,
                 last_toggle: None,
                 update,
+                schedule,
             }),
             tray: RefCell::new(None),
             shutdown: RefCell::new(Some(ctx.shutdown)),
@@ -656,6 +665,10 @@ impl Controller {
         app.set_start_with_windows(config.start_with_windows);
         app.set_start_minimized(config.start_minimized);
         app.set_auto_connect(config.auto_connect);
+        app.set_schedule_off_enabled(config.schedule_off_enabled);
+        app.set_schedule_off_time(shared(schedule::format_time(config.schedule_off_minute())));
+        app.set_schedule_on_enabled(config.schedule_on_enabled);
+        app.set_schedule_on_time(shared(schedule::format_time(config.schedule_on_minute())));
         app.set_auto_update(config.auto_update);
         app.set_updates_supported(self.demo || self.updater.is_some());
         app.set_clock_index(view::timing_index(&config.timing_protocol));
@@ -675,19 +688,33 @@ impl Controller {
         }
         self.apply_snapshot(&snapshot);
         // After a self-update the stream resumes when the user was connected, whatever
-        // "Connect automatically" says.
-        let connect = {
+        // "Connect automatically" and the schedule say. Otherwise a start in the off
+        // part of a scheduled day stays off; the on time connects later.
+        let (connect, held_until) = {
             let s = self.state.borrow();
-            (s.config.auto_connect || resume)
-                && !view::effective_address(&snapshot, &s.config.device_ip).is_empty()
+            let schedule = s.schedule.schedule();
+            let off_now = schedule.off_at(schedule::minute_of_day(schedule::local_minutes_now()));
+            let has_address = !view::effective_address(&snapshot, &s.config.device_ip).is_empty();
+            let connect =
+                view::connect_at_start(s.config.auto_connect, resume, has_address, off_now);
+            let held = !connect
+                && view::connect_at_start(s.config.auto_connect, resume, has_address, false);
+            (connect, schedule.on.filter(|_| held))
         };
         if resume {
             tracing::info!(connect, "resuming the connection after the update");
+        }
+        if let Some(on) = held_until {
+            tracing::info!(
+                "schedule: not connecting at start, the connection turns on at {}",
+                schedule::format_time(on)
+            );
         }
         if connect {
             self.set_wants(true);
             self.engine.send(Command::Connect);
         }
+        self.refresh_status();
 
         if !self.demo {
             self.reconcile_autostart();
@@ -765,6 +792,18 @@ impl Controller {
         });
         app.on_auto_connect_toggled(|on| {
             with_controller(|c| c.edit_config(|config| config.auto_connect = on))
+        });
+        app.on_schedule_off_toggled(|on| {
+            with_controller(|c| c.edit_schedule(|config| config.schedule_off_enabled = on))
+        });
+        app.on_schedule_off_time_accepted(|text| {
+            with_controller(|c| c.schedule_time_accepted(schedule::Switch::Off, &text))
+        });
+        app.on_schedule_on_toggled(|on| {
+            with_controller(|c| c.edit_schedule(|config| config.schedule_on_enabled = on))
+        });
+        app.on_schedule_on_time_accepted(|text| {
+            with_controller(|c| c.schedule_time_accepted(schedule::Switch::On, &text))
         });
         app.on_auto_update_toggled(|on| with_controller(|c| c.set_auto_update(on)));
         app.on_check_updates(|| with_controller(|c| c.check_updates()));
@@ -1055,6 +1094,7 @@ impl Controller {
         if changed {
             self.apply_snapshot(&snapshot);
         }
+        self.check_schedule();
 
         let maintain = {
             let mut s = self.state.borrow_mut();
@@ -1182,11 +1222,99 @@ impl Controller {
         possible || !on
     }
 
-    /// Status pill and the line under the speaker card (engine error or the address
-    /// hint), from the last snapshot as presented (a stale "no address" error is shown
-    /// as Disconnected once an address is set).
+    // ---------------------------------------------------------------- schedule
+
+    /// Switch the connection when a scheduled time has come (also one that passed
+    /// while the PC slept; the tick does not run then).
+    fn check_schedule(&self) {
+        let due = {
+            let mut s = self.state.borrow_mut();
+            let due = s.schedule.poll(schedule::local_minutes_now());
+            due.filter(|_| !s.quitting)
+        };
+        let Some(switch) = due else {
+            return;
+        };
+        let (wants, schedule) = {
+            let s = self.state.borrow();
+            (s.wants, s.schedule.schedule())
+        };
+        match switch {
+            schedule::Switch::Off if wants => {
+                let time = schedule.off.map(schedule::format_time).unwrap_or_default();
+                tracing::info!("schedule: turning the connection off ({time})");
+                self.set_connection(false);
+            }
+            schedule::Switch::On if !wants => {
+                let time = schedule.on.map(schedule::format_time).unwrap_or_default();
+                let has_address = {
+                    let s = self.state.borrow();
+                    let snapshot = s
+                        .last_snapshot
+                        .clone()
+                        .unwrap_or_else(|| self.engine.snapshot());
+                    !view::effective_address(&snapshot, &s.config.device_ip).is_empty()
+                };
+                if has_address {
+                    tracing::info!("schedule: turning the connection on ({time})");
+                    self.set_connection(true);
+                } else {
+                    tracing::info!("schedule: not connecting ({time}), no speaker address is set");
+                }
+            }
+            // Already in the scheduled state.
+            schedule::Switch::Off | schedule::Switch::On => {}
+        }
+    }
+
+    /// Change a schedule setting. The new schedule counts from now: a time that has
+    /// just passed does not act.
+    fn edit_schedule(&self, edit: impl FnOnce(&mut Config)) {
+        self.edit_config(edit);
+        let schedule = {
+            let mut s = self.state.borrow_mut();
+            let schedule = Schedule::from_config(&s.config);
+            s.schedule.set(schedule, schedule::local_minutes_now());
+            schedule
+        };
+        tracing::info!(
+            off = ?schedule.off.map(schedule::format_time),
+            on = ?schedule.on.map(schedule::format_time),
+            "schedule changed"
+        );
+        self.refresh_status();
+    }
+
+    /// A time was typed into the off or on box: keep it when it is a time of day and
+    /// show it as "HH:MM"; otherwise put the previous time back.
+    fn schedule_time_accepted(&self, which: schedule::Switch, text: &str) {
+        let saved = {
+            let s = self.state.borrow();
+            match which {
+                schedule::Switch::Off => s.config.schedule_off_minute(),
+                schedule::Switch::On => s.config.schedule_on_minute(),
+            }
+        };
+        let (time, changed) = view::accepted_time(text, saved);
+        if changed {
+            let time = time.clone();
+            self.edit_schedule(|config| match which {
+                schedule::Switch::Off => config.schedule_off_time = time,
+                schedule::Switch::On => config.schedule_on_time = time,
+            });
+        }
+        let app = self.app();
+        match which {
+            schedule::Switch::Off => app.set_schedule_off_time(shared(time)),
+            schedule::Switch::On => app.set_schedule_on_time(shared(time)),
+        }
+    }
+
+    /// Status pill, what the schedule does next, and the line under the speaker card
+    /// (engine error or the address hint), from the last snapshot as presented (a stale
+    /// "no address" error is shown as Disconnected once an address is set).
     fn refresh_status(&self) {
-        let (text, kind, error) = {
+        let (text, kind, error, note) = {
             let s = self.state.borrow();
             let raw = s
                 .last_snapshot
@@ -1198,12 +1326,14 @@ impl Controller {
                 view::status_text(&snap, has_address),
                 view::status_kind(&snap),
                 view::error_line(&snap, s.no_address_hint),
+                view::schedule_note(s.schedule.schedule(), s.wants),
             )
         };
         let app = self.app();
         app.set_status_text(shared(text));
         app.set_status_kind(ui_status_kind(kind));
         app.set_error_text(shared(error));
+        app.set_schedule_note(shared(note));
     }
 
     // ------------------------------------------------------------------ source
@@ -2766,6 +2896,154 @@ mod tests {
     /// and key events in a headless window (software renderer, no screen). The main
     /// page's Source list asks for a device refresh each time it opens (`opened` ->
     /// `App.refresh-sources()`).
+    mod time_row {
+        use std::rc::Rc;
+
+        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+        use slint::platform::{Key, Platform, PointerEventButton, WindowAdapter, WindowEvent};
+        use slint::{ComponentHandle, LogicalPosition, PhysicalSize, PlatformError};
+
+        #[allow(clippy::all, clippy::pedantic, missing_docs, unused_qualifications)]
+        mod harness {
+            slint::slint! {
+                #[style = "fluent"]
+                import { TimeRow } from "../ui/controls.slint";
+
+                export component Harness inherits Window {
+                    width: 420px;
+                    height: 160px;
+                    in-out property <string> time: "00:00";
+                    in-out property <bool> checked;
+                    out property <string> accepted-text;
+                    out property <int> accepts;
+                    out property <int> toggles;
+                    out property <bool> last-toggle;
+                    TimeRow {
+                        x: 0px;
+                        y: 0px;
+                        width: 420px;
+                        height: 64px;
+                        title: "Turn off at";
+                        description: "Disconnect every day at this time";
+                        label: "Time to turn off";
+                        time <=> root.time;
+                        checked <=> root.checked;
+                        toggled(on) => {
+                            root.toggles += 1;
+                            root.last-toggle = on;
+                        }
+                        time-accepted(text) => {
+                            root.accepts += 1;
+                            root.accepted-text = text;
+                        }
+                    }
+                    // Something else that takes focus when clicked.
+                    FocusScope {
+                        x: 20px;
+                        y: 100px;
+                        width: 80px;
+                        height: 40px;
+                    }
+                }
+            }
+        }
+        use harness::Harness;
+
+        struct HeadlessPlatform(Rc<MinimalSoftwareWindow>);
+
+        impl Platform for HeadlessPlatform {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+                Ok(self.0.clone())
+            }
+        }
+
+        struct Driver {
+            ui: Harness,
+        }
+
+        impl Driver {
+            fn send(&self, event: WindowEvent) {
+                self.ui.window().dispatch_event(event);
+                // Runs the `changed` handlers, as each event-loop iteration does.
+                slint::platform::update_timers_and_animations();
+            }
+
+            fn click(&self, (x, y): (f32, f32)) {
+                let position = LogicalPosition::new(x, y);
+                let button = PointerEventButton::Left;
+                self.send(WindowEvent::PointerMoved { position });
+                self.send(WindowEvent::PointerPressed { position, button });
+                self.send(WindowEvent::PointerReleased { position, button });
+            }
+
+            fn key(&self, text: slint::SharedString) {
+                self.send(WindowEvent::KeyPressed { text: text.clone() });
+                self.send(WindowEvent::KeyReleased { text });
+            }
+
+            fn type_text(&self, text: &str) {
+                for c in text.chars() {
+                    self.key(c.to_string().into());
+                }
+            }
+        }
+
+        #[test]
+        fn a_typed_time_is_handed_over_on_enter_and_on_leaving_the_box() {
+            let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+            slint::platform::set_platform(Box::new(HeadlessPlatform(window.clone())))
+                .expect("a fresh test thread has no Slint platform yet");
+            let ui = Harness::new().unwrap();
+            ui.show().unwrap();
+            window.set_size(PhysicalSize::new(420, 160));
+            let d = Driver { ui };
+            let ui = &d.ui;
+
+            // Right to left in the 420px row (16px padding, 8px gaps): the switch, its
+            // On/Off label, the 72px time box.
+            let (time_box, switch, elsewhere) = ((288.0, 32.0), (384.0, 32.0), (60.0, 120.0));
+
+            // Enter hands the text over as typed.
+            ui.set_time("".into());
+            d.click(time_box);
+            d.type_text("7:30pm");
+            assert_eq!(ui.get_time(), "7:30pm");
+            assert_eq!(ui.get_accepts(), 0, "nothing is handed over while typing");
+            d.key(Key::Return.into());
+            assert_eq!(ui.get_accepts(), 1);
+            assert_eq!(ui.get_accepted_text(), "7:30pm");
+
+            // The controller answers with the time it understood; the box shows it.
+            ui.set_time("19:30".into());
+            assert_eq!(ui.get_time(), "19:30");
+
+            // Leaving the box hands the text over too (here unchanged).
+            d.click(elsewhere);
+            assert_eq!(ui.get_accepts(), 2);
+            assert_eq!(ui.get_accepted_text(), "19:30");
+
+            // Typing and clicking away, without Enter.
+            ui.set_time("".into());
+            d.click(time_box);
+            d.type_text("6");
+            d.click(elsewhere);
+            assert_eq!(ui.get_accepts(), 3);
+            assert_eq!(ui.get_accepted_text(), "6");
+
+            // The switch reports each change.
+            assert!(!ui.get_checked());
+            d.click(switch);
+            assert!(ui.get_checked());
+            assert_eq!(ui.get_toggles(), 1);
+            assert!(ui.get_last_toggle());
+            d.click(switch);
+            assert!(!ui.get_checked());
+            assert_eq!(ui.get_toggles(), 2);
+            assert!(!ui.get_last_toggle());
+            assert_eq!(ui.get_accepts(), 3, "the switch does not touch the time");
+        }
+    }
+
     mod drop_down_and_push_button {
         use std::rc::Rc;
 

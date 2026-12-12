@@ -1,10 +1,11 @@
-// Settings page: speaker address + Find popup, startup, updates, advanced, about.
+// Settings page: speaker address + Find popup, startup, schedule, updates, advanced,
+// about.
 
 import { AboutSlint, LineEdit, ScrollView, Spinner, TextEdit } from "std-widgets.slint";
 import { DropDown, PushButton } from "widgets.slint";
 import { App, ScanRow } from "state.slint";
 import { Theme, Icons } from "theme.slint";
-import { Card, CardFrame, Caption, IconButton, InfoBar, Link, SectionTitle, SettingRow, SoftShadow, SwitchRow } from "controls.slint";
+import { Card, CardFrame, Caption, IconButton, InfoBar, Link, SectionTitle, SettingRow, SoftShadow, SwitchRow, TimeRow } from "controls.slint";
 
 export component SettingsPage inherits Rectangle {
     property <int> about-request: App.about-request;
@@ -145,6 +146,37 @@ export component SettingsPage inherits Rectangle {
                 checked <=> App.auto-connect;
                 toggled(on) => {
                     App.auto-connect-toggled(on);
+                }
+            }
+
+            // --------------------------------------------------------------- Schedule
+            SectionTitle {
+                text: "Schedule";
+            }
+            TimeRow {
+                title: "Turn off at";
+                description: "Disconnect every day at this time";
+                label: "Time to turn off";
+                time <=> App.schedule-off-time;
+                checked <=> App.schedule-off-enabled;
+                toggled(on) => {
+                    App.schedule-off-toggled(on);
+                }
+                time-accepted(text) => {
+                    App.schedule-off-time-accepted(text);
+                }
+            }
+            TimeRow {
+                title: "Turn on at";
+                description: "Connect every day at this time";
+                label: "Time to turn on";
+                time <=> App.schedule-on-time;
+                checked <=> App.schedule-on-enabled;
+                toggled(on) => {
+                    App.schedule-on-toggled(on);
+                }
+                time-accepted(text) => {
+                    App.schedule-on-time-accepted(text);
                 }
             }
 

@@ -16,7 +16,8 @@ Windows 10/11, written in Rust with a [Slint](https://slint.dev) UI, living in t
 * Follows the Windows light/dark theme; closes to the tray and keeps streaming.
 * Reconnects by itself when the speaker or Wi-Fi drops out.
 * Follows your default playback device when you switch it.
-* Optional: start with Windows, automatic signed updates.
+* Optional: start with Windows, automatic signed updates, a daily schedule that turns
+  streaming off and on (for example off at midnight, on again at 7).
 
 Tested with a HomePod mini on tvOS 27. WinPods speaks AirPlay 2 only (AirPlay 1
 devices such as the AirPort Express are not supported).
@@ -99,6 +100,13 @@ never changes firewall or other security settings.
 
 * **Start with Windows**: adds WinPods to your sign-in apps (minimized to the tray). If
   you disable it in Task Manager → Startup apps, WinPods shows that instead of fighting it.
+* **Schedule**: *Turn off at* disconnects from the speaker every day at that time and
+  *Turn on at* connects again; each has its own switch, so you can use one without the
+  other. Type the time as `23:30`, `7` or `7am`. The schedule acts at those two times
+  only: if you connect by hand during the night, it stays on until the next turn-off
+  time. A time that passes while the PC sleeps is caught up when it wakes, and with
+  both times set WinPods does not connect automatically when it starts during the off
+  hours. The main window shows what comes next ("Turns off at 00:00").
 * **Automatic updates**: once a day WinPods checks GitHub for a newer release. A release
   is only offered if its checksum file carries a valid signature from the WinPods
   release key built into the app (unsigned releases are ignored); the new exe is then

@@ -5,7 +5,7 @@
 // GPU one: no drop shadows, no gradients on rounded shapes and no clipping that
 // relies on rounded corners, none of which the software renderer supports.
 
-import { Switch } from "std-widgets.slint";
+import { LineEdit, Switch } from "std-widgets.slint";
 import { Theme, Icons } from "theme.slint";
 import { StatusKind } from "state.slint";
 
@@ -107,6 +107,50 @@ export component SwitchRow inherits SettingRow {
         accessible-label: root.title;
         toggled => {
             root.toggled(self.checked);
+        }
+    }
+}
+
+// A daily time with an On/Off toggle. `time-accepted` carries the text when Enter is
+// pressed or the box loses focus; Rust then puts the time it understood back in `time`.
+export component TimeRow inherits SettingRow {
+    in-out property <string> time;
+    in-out property <bool> checked;
+    in property <string> label;
+    callback toggled(bool);
+    callback time-accepted(string);
+    VerticalLayout {
+        alignment: center;
+        LineEdit {
+            width: 72px;
+            text <=> root.time;
+            horizontal-alignment: center;
+            accessible-label: root.label;
+            accepted(text) => {
+                root.time-accepted(text);
+            }
+            changed has-focus => {
+                if !self.has-focus {
+                    root.time-accepted(self.text);
+                }
+            }
+        }
+    }
+    Text {
+        text: toggle.checked ? "On" : "Off";
+        color: Theme.text;
+        vertical-alignment: center;
+        horizontal-alignment: right;
+        min-width: 24px;
+    }
+    VerticalLayout {
+        alignment: center;
+        toggle := Switch {
+            checked <=> root.checked;
+            accessible-label: root.title;
+            toggled => {
+                root.toggled(self.checked);
+            }
         }
     }
 }

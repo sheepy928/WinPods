@@ -1,6 +1,6 @@
 //! `%APPDATA%\WinPods\config.json`. CONTRACT: field names and defaults are frozen
 //! (they match the Python v0.1 keys so existing configs load; unknown keys such as
-//! v0.1's `firewall_punch` are ignored).
+//! v0.1's `firewall_punch` are ignored). Later versions only add keys.
 //!
 //! Ownership rule: one owner per process (UI thread in WinPods.exe, main thread in
 //! winpods-cli). The engine never writes config. Saves are atomic (write a temp file
@@ -18,7 +18,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::{paths, win};
+use crate::{paths, schedule, win};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -57,6 +57,14 @@ pub struct Config {
     /// Slint renderer: "auto" (software) or "gpu" (OpenGL); "software", written by
     /// older versions, means "auto".
     pub renderer: String,
+    /// Switch the connection off every day at `schedule_off_time`.
+    pub schedule_off_enabled: bool,
+    /// Local time of day, "HH:MM" (24-hour).
+    pub schedule_off_time: String,
+    /// Switch the connection on every day at `schedule_on_time`.
+    pub schedule_on_enabled: bool,
+    /// Local time of day, "HH:MM" (24-hour).
+    pub schedule_on_time: String,
 }
 
 impl Default for Config {
@@ -81,6 +89,10 @@ impl Default for Config {
             last_update_check: None,
             close_hint_shown: false,
             renderer: "auto".to_string(),
+            schedule_off_enabled: false,
+            schedule_off_time: schedule::DEFAULT_OFF_TIME.to_string(),
+            schedule_on_enabled: false,
+            schedule_on_time: schedule::DEFAULT_ON_TIME.to_string(),
         }
     }
 }
@@ -117,6 +129,20 @@ impl Config {
     /// (used by the CLI so its overrides never leak into the file).
     pub fn persist_identity(device_id: &str, device_name: &str) -> std::io::Result<()> {
         Self::persist_identity_at(&paths::config_path(), device_id, device_name)
+    }
+
+    /// Minute of the day of `schedule_off_time` (midnight when it is not a time).
+    pub fn schedule_off_minute(&self) -> u16 {
+        schedule::parse_time(&self.schedule_off_time)
+            .or_else(|| schedule::parse_time(schedule::DEFAULT_OFF_TIME))
+            .unwrap_or(0)
+    }
+
+    /// Minute of the day of `schedule_on_time` (07:00 when it is not a time).
+    pub fn schedule_on_minute(&self) -> u16 {
+        schedule::parse_time(&self.schedule_on_time)
+            .or_else(|| schedule::parse_time(schedule::DEFAULT_ON_TIME))
+            .unwrap_or(7 * 60)
     }
 
     /// Latency clamped to 75..=5000 ms.
@@ -315,6 +341,11 @@ mod tests {
         assert_eq!(c.log_level, "INFO");
         assert_eq!(c.renderer, "auto");
         assert_eq!(c.device_id, None);
+        // The schedule is off until the user switches it on.
+        assert!(!c.schedule_off_enabled && !c.schedule_on_enabled);
+        assert_eq!(c.schedule_off_time, "00:00");
+        assert_eq!(c.schedule_on_time, "07:00");
+        assert_eq!((c.schedule_off_minute(), c.schedule_on_minute()), (0, 420));
     }
 
     #[test]

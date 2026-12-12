@@ -1,7 +1,8 @@
 //! `--demo`: a mock engine with plausible, changing data so the UI can be explored and
 //! screenshot without a speaker, audio capture or any network access.
 //!
-//! Usage: `WinPods.exe --demo [--theme light|dark] [--page main|settings] [--update]`.
+//! Usage: `WinPods.exe --demo [--theme light|dark] [--page main|settings] [--update]
+//! [--schedule-off HH:MM] [--schedule-on HH:MM]`.
 //! Demo mode never saves config, touches the Run key or checks for updates (see
 //! [`UiContext::demo`]).
 
@@ -10,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use winpods_app::Config;
+use winpods_app::{Config, schedule};
 use winpods_engine::{
     CaptureSelection, Command, DeviceInfo, DeviceKind, EngineApi, ScanResult, ScanState, Snapshot,
     State,
@@ -42,11 +43,15 @@ pub struct DemoOptions {
     pub page: Page,
     /// Pretend an update is available from the start.
     pub update: bool,
+    /// Start with "Turn off at" set to this minute of the day.
+    pub schedule_off: Option<u16>,
+    /// Start with "Turn on at" set to this minute of the day.
+    pub schedule_on: Option<u16>,
 }
 
 impl DemoOptions {
-    /// Parse `--theme light|dark|system`, `--page main|settings` and `--update`;
-    /// unknown arguments and values are ignored.
+    /// Parse `--theme light|dark|system`, `--page main|settings`, `--update` and
+    /// `--schedule-off|--schedule-on HH:MM`; unknown arguments and values are ignored.
     pub fn parse(args: &[String]) -> DemoOptions {
         let mut options = DemoOptions::default();
         let mut iter = args.iter();
@@ -66,6 +71,12 @@ impl DemoOptions {
                     }
                 }
                 "--update" => options.update = true,
+                "--schedule-off" => {
+                    options.schedule_off = iter.next().and_then(|v| schedule::parse_time(v));
+                }
+                "--schedule-on" => {
+                    options.schedule_on = iter.next().and_then(|v| schedule::parse_time(v));
+                }
                 _ => {}
             }
         }
@@ -78,9 +89,18 @@ pub fn run_demo(args: &[String]) -> anyhow::Result<()> {
     let options = DemoOptions::parse(args);
     let engine = Arc::new(MockEngine::new());
     let for_shutdown = Arc::clone(&engine);
+    let mut config = Config::default();
+    if let Some(minute) = options.schedule_off {
+        config.schedule_off_enabled = true;
+        config.schedule_off_time = schedule::format_time(minute);
+    }
+    if let Some(minute) = options.schedule_on {
+        config.schedule_on_enabled = true;
+        config.schedule_on_time = schedule::format_time(minute);
+    }
     let ctx = UiContext {
         engine,
-        config: Config::default(),
+        config,
         start_hidden: false,
         resume_connection: false,
         instance: None,
@@ -533,6 +553,11 @@ mod tests {
         let bad = DemoOptions::parse(&args(&["--theme", "purple", "--page"]));
         assert_eq!(bad.theme, ColorSchemeOverride::System);
         assert_eq!(bad.page, Page::Main);
+        let timed = DemoOptions::parse(&args(&["--schedule-off", "0:00", "--schedule-on", "7am"]));
+        assert_eq!(timed.schedule_off, Some(0));
+        assert_eq!(timed.schedule_on, Some(7 * 60));
+        let untimed = DemoOptions::parse(&args(&["--schedule-off", "late", "--schedule-on"]));
+        assert_eq!((untimed.schedule_off, untimed.schedule_on), (None, None));
     }
 
     #[test]

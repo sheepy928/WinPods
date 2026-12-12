@@ -132,6 +132,12 @@ export component MainPage inherits Rectangle {
                                 kind: App.status-kind;
                             }
                         }
+                        if App.schedule-note != "": Text {
+                            text: App.schedule-note;
+                            color: Theme.text-secondary;
+                            font-size: Theme.caption;
+                            overflow: elide;
+                        }
                     }
                     HorizontalLayout {
                         spacing: 10px;

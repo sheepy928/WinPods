@@ -6,6 +6,7 @@ pub mod config;
 pub mod install;
 pub mod logging;
 pub mod paths;
+pub mod schedule;
 pub mod single_instance;
 pub mod update_key;
 pub mod updater;
