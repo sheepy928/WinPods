@@ -28,6 +28,26 @@ impl State {
     }
 }
 
+/// Who ended a stream that the engine does not bring back by itself (see
+/// [`EngineSettings::yield_speaker`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EndedBy {
+    /// Another device (an iPhone, say) has the speaker now.
+    OtherDevice,
+    /// The speaker ended the connection and nobody uses it: it was told to, by a Home
+    /// app automation for example.
+    Speaker,
+}
+
+impl EndedBy {
+    pub fn text(self) -> &'static str {
+        match self {
+            EndedBy::OtherDevice => "Another device took over the speaker",
+            EndedBy::Speaker => "The speaker ended the connection",
+        }
+    }
+}
+
 /// What to capture, as stored in config: `"default"` or a device display name, plus
 /// an optional endpoint id that wins when present.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +96,10 @@ pub struct EngineSettings {
     /// Fail instead of falling back to a dynamic port when UDP 319/320 are taken
     /// (the CLI preflight uses this during hardware tests).
     pub require_standard_ptp_ports: bool,
+    /// Stay off when another device takes the speaker over or the speaker itself ends
+    /// the connection, instead of taking it back. Dropouts (the network, a speaker that
+    /// restarts, this PC asleep) are reconnected either way.
+    pub yield_speaker: bool,
 }
 
 /// Commands from the UI/CLI.
@@ -90,6 +114,8 @@ pub enum Command {
     SetVolume(Option<f32>),
     SetTiming(TimingProtocol),
     SetCodec(Codec),
+    /// See [`EngineSettings::yield_speaker`].
+    SetYieldSpeaker(bool),
     /// Re-enumerate capture devices into `Snapshot::devices`.
     RefreshDevices,
     /// Run a ~5 s network scan into `Snapshot::scan`.
@@ -126,6 +152,17 @@ pub struct Snapshot {
     pub error: String,
     /// Seconds until the next reconnect attempt (Reconnecting only).
     pub retry_in_s: f32,
+    /// `Reconnecting`, but not decided yet: the receiver closed the connection, and the
+    /// engine is finding out whether to stay off (`ended_by`) or to reconnect.
+    pub checking: bool,
+    /// Why the engine disconnected by itself and stays off: the receiver ended the
+    /// stream. Cleared by the next Connect, Disconnect or change of address. Never set
+    /// without [`EngineSettings::yield_speaker`].
+    pub ended_by: Option<EndedBy>,
+    /// How often that has happened. A UI switches its Connect control off when this goes
+    /// up, not whenever `ended_by` is set: a snapshot from just before the engine handled
+    /// a Connect still has the old `ended_by`.
+    pub yields: u64,
 
     // receiver
     pub device_ip: String,

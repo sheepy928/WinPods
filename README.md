@@ -14,7 +14,8 @@ Windows 10/11, written in Rust with a [Slint](https://slint.dev) UI, living in t
 
 * One self-contained `WinPods.exe` (no Python, no runtime to install).
 * Follows the Windows light/dark theme; closes to the tray and keeps streaming.
-* Reconnects by itself when the speaker or Wi-Fi drops out.
+* Reconnects by itself when the speaker or Wi-Fi drops out, and lets go of the speaker
+  when you pick it on your iPhone or a Home app automation disconnects it.
 * Follows your default playback device when you switch it.
 * Optional: start with Windows, automatic signed updates, a daily schedule that turns
   streaming off and on (for example off at midnight, on again at 7).
@@ -98,6 +99,12 @@ never changes firewall or other security settings.
 
 ## Settings
 
+* **Let other devices take over** (on by default): when you choose the speaker on an iPhone
+  or another device, or a Home app automation disconnects it, WinPods turns itself off
+  instead of taking the speaker back, and the main window says why. It stays off until you
+  turn it on again, the schedule's *Turn on at* time comes, or WinPods starts the next time
+  with *Connect automatically* on. Real dropouts (Wi-Fi, a speaker that restarts, a PC that
+  slept) are still reconnected. Switch it off to have WinPods always reconnect.
 * **Start with Windows**: adds WinPods to your sign-in apps (minimized to the tray). If
   you disable it in Task Manager → Startup apps, WinPods shows that instead of fighting it.
 * **Schedule**: *Turn off at* disconnects from the speaker every day at that time and
@@ -184,7 +191,7 @@ WASAPI loopback ─► resample to 44.1 kHz ─► ring ─► sender thread ─
 | `crates/rt` | monotonic clock, events, high-resolution timers, MMCSS, the capture→sender ring |
 | `crates/airplay` | HAP transient pairing (SRP-6a), encrypted RTSP, SETUP, event channel, PTP follower, timing anchors, the real-time RTP sender, unicast mDNS |
 | `crates/audio` | WASAPI capture of any playback/recording device, default-device tracking, resampling, test tone |
-| `crates/engine` | supervisor: connects everything, reconnects with backoff, publishes status |
+| `crates/engine` | supervisor: connects everything, reconnects with backoff, stays off after a takeover, publishes status |
 | `crates/app` | config, logging, start with Windows, single instance, signed updater |
 | `apps/winpods` | the Slint window and tray (`WinPods.exe`) |
 | `apps/winpods-cli` | diagnostics CLI |
@@ -202,6 +209,11 @@ WASAPI loopback ─► resample to 44.1 kHz ─► ring ─► sender thread ─
   of delay per hour of streaming). WinPods measures how far the audio it sends runs
   ahead of the timeline and nudges the resampler by that much (at most 0.1 %, far too
   little to hear), so the delay stays where you set it however long a stream runs.
+* **A takeover is told apart from a dropout.** Either way the HomePod's connection is gone.
+  When the HomePod closed it while it had been answering normally, WinPods asks it a few
+  seconds later (unicast mDNS) whether it is still there: a speaker that answers was taken
+  over or stopped, and its status flags say whether somebody is using it; one that does not
+  answer is restarting or out of reach, and WinPods reconnects.
 * **Bursty loopback audio** (Windows delivers it in 10–25 ms bursts) never makes the
   speaker resynchronise: silence is only inserted when Windows stops playing, and audio
   that piles up after a hiccup is trimmed so the delay never grows.

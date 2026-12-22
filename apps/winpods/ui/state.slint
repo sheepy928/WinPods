@@ -25,6 +25,8 @@ export global App {
     in property <string> status-text: "Disconnected";
     in property <StatusKind> status-kind: StatusKind.idle;
     in property <string> error-text;
+    // Why WinPods turned itself off ("Another device took over..."); "" = it did not.
+    in property <string> notice-text;
     in-out property <bool> connect-on;
     // What the schedule does next ("Turns off at 00:00"); "" without a schedule.
     in property <string> schedule-note;
@@ -67,6 +69,7 @@ export global App {
     in property <bool> scan-running;
     in property <string> scan-message;
     in property <[ScanRow]> scan-results;
+    in-out property <bool> yield-speaker: true;
 
     // ---- settings: startup
     in-out property <bool> start-with-windows;
@@ -110,6 +113,7 @@ export global App {
     callback speaker-ip-accepted(string);
     callback find-speakers();
     callback scan-result-chosen(int);
+    callback yield-speaker-toggled(bool);
     callback start-with-windows-toggled(bool);
     callback use-this-copy();
     callback start-minimized-toggled(bool);

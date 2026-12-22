@@ -169,6 +169,7 @@ fn settings(args: &Args, config: &Config) -> EngineSettings {
         drop_every: args.drop_every.filter(|n| *n > 1),
         // Hardware tests must fail loudly instead of falling back to a dynamic port.
         require_standard_ptp_ports: true,
+        yield_speaker: config.yield_speaker,
     }
 }
 
@@ -398,6 +399,12 @@ fn run(args: &Args, config: &Config) -> Result<ExitCode> {
             }
         }
         if snap.state == State::Error {
+            engine.shutdown();
+            return Ok(ExitCode::FAILURE);
+        }
+        if let Some(by) = snap.ended_by {
+            // The engine stays off now; there is nobody here to turn it on again.
+            say!("{}.", by.text());
             engine.shutdown();
             return Ok(ExitCode::FAILURE);
         }

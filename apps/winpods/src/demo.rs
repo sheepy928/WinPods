@@ -2,7 +2,7 @@
 //! screenshot without a speaker, audio capture or any network access.
 //!
 //! Usage: `WinPods.exe --demo [--theme light|dark] [--page main|settings] [--update]
-//! [--schedule-off HH:MM] [--schedule-on HH:MM]`.
+//! [--schedule-off HH:MM] [--schedule-on HH:MM] [--taken-over]`.
 //! Demo mode never saves config, touches the Run key or checks for updates (see
 //! [`UiContext::demo`]).
 
@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use winpods_app::{Config, schedule};
 use winpods_engine::{
-    CaptureSelection, Command, DeviceInfo, DeviceKind, EngineApi, ScanResult, ScanState, Snapshot,
-    State,
+    CaptureSelection, Command, DeviceInfo, DeviceKind, EndedBy, EngineApi, ScanResult, ScanState,
+    Snapshot, State,
 };
 
 use crate::ui::{self, ColorSchemeOverride, Page, RunOptions, UiContext};
@@ -29,6 +29,10 @@ const SPEAKERS: [(&str, &str, &str); 2] = [
 const CONNECT_TIME: Duration = Duration::from_millis(1500);
 /// How long a fake stream restart (settings change) takes.
 const RESTART_TIME: Duration = Duration::from_millis(800);
+/// How long the fake speaker plays with `--taken-over` before another device takes it.
+const TAKEN_AFTER: Duration = Duration::from_secs(3);
+/// How long the fake engine then takes to find out.
+const CHECK_TIME: Duration = Duration::from_secs(3);
 /// How long a fake scan takes.
 const SCAN_TIME: Duration = Duration::from_secs(2);
 /// Stats update period of the mock.
@@ -47,11 +51,14 @@ pub struct DemoOptions {
     pub schedule_off: Option<u16>,
     /// Start with "Turn on at" set to this minute of the day.
     pub schedule_on: Option<u16>,
+    /// Another device takes the speaker over a few seconds into the first stream.
+    pub taken_over: bool,
 }
 
 impl DemoOptions {
-    /// Parse `--theme light|dark|system`, `--page main|settings`, `--update` and
-    /// `--schedule-off|--schedule-on HH:MM`; unknown arguments and values are ignored.
+    /// Parse `--theme light|dark|system`, `--page main|settings`, `--update`,
+    /// `--schedule-off|--schedule-on HH:MM` and `--taken-over`; unknown arguments and
+    /// values are ignored.
     pub fn parse(args: &[String]) -> DemoOptions {
         let mut options = DemoOptions::default();
         let mut iter = args.iter();
@@ -77,6 +84,7 @@ impl DemoOptions {
                 "--schedule-on" => {
                     options.schedule_on = iter.next().and_then(|v| schedule::parse_time(v));
                 }
+                "--taken-over" => options.taken_over = true,
                 _ => {}
             }
         }
@@ -88,6 +96,9 @@ impl DemoOptions {
 pub fn run_demo(args: &[String]) -> anyhow::Result<()> {
     let options = DemoOptions::parse(args);
     let engine = Arc::new(MockEngine::new());
+    if options.taken_over {
+        engine.take_over_soon();
+    }
     let for_shutdown = Arc::clone(&engine);
     let mut config = Config::default();
     if let Some(minute) = options.schedule_off {
@@ -124,6 +135,10 @@ pub fn run_demo(args: &[String]) -> anyhow::Result<()> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pending {
     StartStreaming,
+    /// Another device takes the speaker.
+    TakeOver,
+    /// The engine has found out and stays off.
+    StayOff,
     FinishScan,
 }
 
@@ -131,6 +146,8 @@ struct Inner {
     snap: Snapshot,
     pending: Vec<(Instant, Pending)>,
     streaming_since: Option<Instant>,
+    /// The next stream is taken over ([`TAKEN_AFTER`]).
+    take_over: bool,
     last_tick: Instant,
     rng: u64,
 }
@@ -175,6 +192,7 @@ impl MockEngine {
                 snap,
                 pending: Vec::new(),
                 streaming_since: None,
+                take_over: false,
                 last_tick: now,
                 rng: 0x9E37_79B9_7F4A_7C15,
             }),
@@ -200,6 +218,11 @@ impl MockEngine {
             shared,
             ticker: Mutex::new(ticker),
         }
+    }
+
+    /// Another device takes the speaker over during the next stream.
+    fn take_over_soon(&self) {
+        lock(&self.shared.inner).take_over = true;
     }
 
     fn stop_ticker(&self) {
@@ -378,6 +401,7 @@ impl Inner {
         self.reset_stream_stats();
         self.snap.state = State::Connecting;
         self.snap.error.clear();
+        self.snap.ended_by = None;
         self.schedule(now + delay, Pending::StartStreaming);
     }
 
@@ -403,8 +427,23 @@ impl Inner {
                         self.snap.discovered_device_name = Some(self.snap.device_name.clone());
                     }
                     self.streaming_since = Some(now);
+                    if std::mem::take(&mut self.take_over) {
+                        self.schedule(now + TAKEN_AFTER, Pending::TakeOver);
+                    }
                 }
-                Pending::StartStreaming => {}
+                Pending::TakeOver if self.snap.state == State::Streaming => {
+                    self.reset_stream_stats();
+                    self.snap.state = State::Reconnecting;
+                    self.snap.checking = true;
+                    self.schedule(now + CHECK_TIME, Pending::StayOff);
+                }
+                Pending::StayOff if self.snap.checking => {
+                    self.snap.state = State::Disconnected;
+                    self.snap.checking = false;
+                    self.snap.ended_by = Some(EndedBy::OtherDevice);
+                    self.snap.yields += 1;
+                }
+                Pending::StartStreaming | Pending::TakeOver | Pending::StayOff => {}
                 Pending::FinishScan => {
                     let found = SPEAKERS
                         .iter()
@@ -451,6 +490,7 @@ impl Inner {
                         "No speaker address set: enter the speaker's IP address or use Find."
                             .to_string();
                 } else if !matches!(self.snap.state, State::Streaming | State::Connecting) {
+                    self.snap.checking = false;
                     self.begin_connect(now, CONNECT_TIME);
                 }
             }
@@ -458,6 +498,8 @@ impl Inner {
                 self.pending.retain(|(_, p)| *p != Pending::StartStreaming);
                 self.reset_stream_stats();
                 self.snap.state = State::Disconnected;
+                self.snap.checking = false;
+                self.snap.ended_by = None;
                 self.snap.render_ms = None;
             }
             Command::SetLatency(ms) => {
@@ -497,6 +539,8 @@ impl Inner {
                 self.snap.codec = codec;
                 self.restart_if_active(now);
             }
+            // The mock never takes a speaker back.
+            Command::SetYieldSpeaker(_) => {}
             Command::RefreshDevices => {
                 self.snap.devices = Arc::new(demo_devices());
                 resolve_capture(&mut self.snap);
@@ -558,6 +602,40 @@ mod tests {
         assert_eq!(timed.schedule_on, Some(7 * 60));
         let untimed = DemoOptions::parse(&args(&["--schedule-off", "late", "--schedule-on"]));
         assert_eq!((untimed.schedule_off, untimed.schedule_on), (None, None));
+        assert!(!default.taken_over);
+        assert!(DemoOptions::parse(&args(&["--demo", "--taken-over"])).taken_over);
+    }
+
+    #[test]
+    fn a_takeover_can_be_shown() {
+        let engine = MockEngine::manual();
+        engine.take_over_soon();
+        let t0 = Instant::now();
+        engine.shared.apply(Command::Connect, t0);
+        let streaming = t0 + CONNECT_TIME;
+        engine.shared.tick(streaming);
+        assert_eq!(engine.snapshot().state, State::Streaming);
+        engine.shared.tick(streaming + TAKEN_AFTER);
+        let snap = engine.snapshot();
+        assert!(snap.checking);
+        assert_eq!(view::status_text(&snap, true), "Checking the speaker…");
+        assert_eq!(engine.peak(), 0.0);
+        let decided = streaming + TAKEN_AFTER + CHECK_TIME;
+        engine.shared.tick(decided);
+        let snap = engine.snapshot();
+        assert_eq!(snap.state, State::Disconnected);
+        assert_eq!(
+            (snap.ended_by, snap.yields),
+            (Some(EndedBy::OtherDevice), 1)
+        );
+        // Turned on again, it keeps the speaker.
+        engine.shared.apply(Command::Connect, decided);
+        assert_eq!(engine.snapshot().ended_by, None);
+        engine.shared.tick(decided + CONNECT_TIME);
+        engine
+            .shared
+            .tick(decided + CONNECT_TIME + TAKEN_AFTER + CHECK_TIME);
+        assert_eq!(engine.snapshot().state, State::Streaming);
     }
 
     #[test]

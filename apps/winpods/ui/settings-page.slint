@@ -109,6 +109,15 @@ export component SettingsPage inherits Rectangle {
                 }
             }
 
+            SwitchRow {
+                title: "Let other devices take over";
+                description: "Stay off when an iPhone or the Home app cuts in";
+                checked <=> App.yield-speaker;
+                toggled(on) => {
+                    App.yield-speaker-toggled(on);
+                }
+            }
+
             // ---------------------------------------------------------------- Startup
             SectionTitle {
                 text: "Startup";

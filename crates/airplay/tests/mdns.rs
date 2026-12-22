@@ -307,10 +307,12 @@ async fn real_lookup() {
     println!("lookup of {address} took {:?}", started.elapsed());
     println!("{info:#?}");
     println!(
-        "airplay2={} transient={} text_metadata={}",
+        "airplay2={} transient={} text_metadata={} status={:#x} in_use={}",
         info.is_airplay2(),
         info.supports_transient_pairing(),
-        info.supports_text_metadata()
+        info.supports_text_metadata(),
+        info.status_flags().unwrap_or(0),
+        info.in_use()
     );
     assert_eq!(info.address, address);
 }

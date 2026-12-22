@@ -18,3 +18,13 @@ mdns-sd.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+
+# For the mock AirPlay receiver shared with winpods-airplay's tests.
+[dev-dependencies]
+getrandom.workspace = true
+hex.workspace = true
+num-bigint.workspace = true
+plist.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+socket2.workspace = true

@@ -23,6 +23,8 @@
 //! through it. Read EOF (or another connection failure) or 3 consecutive POST
 //! /feedback requests without a response set [`Session::end_reason`]; a feedback
 //! answered with an error status is only logged, as pyatv does.
+//! [`Session::closed_by_receiver`] tells an end the receiver chose (another device took
+//! it over, it was stopped or it restarts) from a connection that broke down.
 //!
 //! Implementation notes:
 //!
@@ -50,7 +52,7 @@
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use parking_lot::Mutex;
 use tokio::net::TcpStream;
@@ -177,20 +179,74 @@ impl From<PairingError> for SessionError {
     }
 }
 
+/// A moment on both clocks. Whether the monotonic one runs on while the PC sleeps is
+/// up to Windows; the wall clock always does, but it can be set.
+#[derive(Debug, Clone, Copy)]
+struct Moment {
+    monotonic: Instant,
+    wall: SystemTime,
+}
+
+impl Moment {
+    fn now() -> Moment {
+        Moment {
+            monotonic: Instant::now(),
+            wall: SystemTime::now(),
+        }
+    }
+
+    /// Time from `earlier` to this moment: the longer of what the two clocks say, so
+    /// that a PC that slept is never taken for one that was there all along.
+    fn since(self, earlier: Moment) -> Duration {
+        let wall = self.wall.duration_since(earlier.wall).unwrap_or_default();
+        self.monotonic
+            .saturating_duration_since(earlier.monotonic)
+            .max(wall)
+    }
+}
+
+/// How a session ended.
+struct End {
+    reason: String,
+    /// See [`Session::closed_by_receiver`].
+    closed_by_receiver: Option<Duration>,
+}
+
 /// State the actor publishes for the synchronous getters.
-#[derive(Default)]
 struct Shared {
-    end_reason: Mutex<Option<String>>,
+    end: Mutex<Option<End>>,
     last_feedback: Mutex<Option<String>>,
+    /// When the receiver last answered anything.
+    last_answer: Mutex<Moment>,
 }
 
 impl Shared {
+    fn new() -> Shared {
+        Shared {
+            end: Mutex::new(None),
+            last_feedback: Mutex::new(None),
+            // A session starts right after the receiver accepted the pairing.
+            last_answer: Mutex::new(Moment::now()),
+        }
+    }
+
     /// Record why the session ended; the first reason wins.
     fn set_end_reason(&self, reason: String) {
-        let mut slot = self.end_reason.lock();
+        self.set_end(reason, false);
+    }
+
+    fn set_end(&self, reason: String, closed_by_receiver: bool) {
+        let mut slot = self.end.lock();
         if slot.is_none() {
-            warn!("session ending: {reason}");
-            *slot = Some(reason);
+            let silent = Moment::now().since(*self.last_answer.lock());
+            warn!(
+                "session ending: {reason} (last answer {:.1} s ago)",
+                silent.as_secs_f32()
+            );
+            *slot = Some(End {
+                reason,
+                closed_by_receiver: closed_by_receiver.then_some(silent),
+            });
         }
     }
 }
@@ -327,7 +383,7 @@ impl Session {
         info!(retries, "paired (transient)");
         client.enable_encryption(&secret.control_keys());
 
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared::new());
         let (commands, inbox) = mpsc::channel(8);
         let actor = tokio::spawn(run_actor(client, inbox, shared.clone()));
         Ok(Session {
@@ -516,7 +572,24 @@ impl Session {
 
     /// Why the session is no longer usable (connection closed, feedback failing).
     pub fn end_reason(&self) -> Option<String> {
-        self.shared.end_reason.lock().clone()
+        self.shared
+            .end
+            .lock()
+            .as_ref()
+            .map(|end| end.reason.clone())
+    }
+
+    /// Set when the session ended because the receiver closed (or reset) the
+    /// connection: how long it had not answered anything by then. While both sides are
+    /// well that is at most about [`FEEDBACK_INTERVAL`]; more means that the network was
+    /// down, or that this PC slept or stood still, and the receiver gave up on it.
+    /// `None` while the session lasts and after any other end.
+    pub fn closed_by_receiver(&self) -> Option<Duration> {
+        self.shared
+            .end
+            .lock()
+            .as_ref()
+            .and_then(|end| end.closed_by_receiver)
     }
 
     /// Latest POST /feedback response body, decoded for diagnostics.
@@ -658,7 +731,17 @@ where
             RtspError::Closed => "receiver closed the connection".to_string(),
             other => format!("connection to the receiver failed: {other}"),
         };
-        shared.set_end_reason(reason);
+        shared.set_end(reason, closed_by_peer(err));
+    }
+}
+
+/// The other side ended the connection (FIN or RST), as opposed to this PC giving up
+/// on it (unreachable network, adapter gone, timeouts) or a protocol error.
+fn closed_by_peer(err: &RtspError) -> bool {
+    match err {
+        RtspError::Closed => true,
+        RtspError::Io(err) => err.kind() == std::io::ErrorKind::ConnectionReset,
+        _ => false,
     }
 }
 
@@ -796,6 +879,7 @@ impl Actor {
 
     /// Hand a response to the request with its CSeq.
     fn dispatch(&mut self, response: Response) {
+        *self.shared.last_answer.lock() = Moment::now();
         let cseq = response.cseq();
         let Some(index) = self.pending.iter().position(|p| Some(p.cseq) == cseq) else {
             debug!(?cseq, "skipping response without a waiting request");
@@ -1015,10 +1099,50 @@ mod tests {
 
     #[test]
     fn end_reason_keeps_the_first_cause() {
-        let shared = Shared::default();
+        let shared = Shared::new();
         shared.set_end_reason("first".into());
-        shared.set_end_reason("second".into());
-        assert_eq!(shared.end_reason.lock().as_deref(), Some("first"));
+        shared.set_end("second".into(), true);
+        let end = shared.end.lock();
+        let end = end.as_ref().expect("ended");
+        assert_eq!(end.reason, "first");
+        assert_eq!(end.closed_by_receiver, None);
+    }
+
+    #[test]
+    fn only_a_fin_or_a_reset_is_the_receivers_doing() {
+        let io = |kind| RtspError::Io(std::io::Error::new(kind, "test"));
+        assert!(closed_by_peer(&RtspError::Closed));
+        assert!(closed_by_peer(&io(std::io::ErrorKind::ConnectionReset)));
+        for kind in [
+            std::io::ErrorKind::ConnectionAborted,
+            std::io::ErrorKind::TimedOut,
+            std::io::ErrorKind::NetworkDown,
+            std::io::ErrorKind::NetworkUnreachable,
+            std::io::ErrorKind::HostUnreachable,
+        ] {
+            assert!(!closed_by_peer(&io(kind)), "{kind:?}");
+        }
+        assert!(!closed_by_peer(&RtspError::Timeout("POST".into())));
+        assert!(!closed_by_peer(&RtspError::Parse("bad".into())));
+    }
+
+    #[test]
+    fn silence_is_the_longer_of_the_two_clocks() {
+        let then = Moment::now();
+        let after = |monotonic: u64, wall: u64| Moment {
+            monotonic: then.monotonic + Duration::from_secs(monotonic),
+            wall: then.wall + Duration::from_secs(wall),
+        };
+        assert_eq!(after(2, 2).since(then), Duration::from_secs(2));
+        // The PC slept for an hour and only one clock noticed.
+        assert_eq!(after(2, 3602).since(then), Duration::from_secs(3602));
+        assert_eq!(after(3602, 2).since(then), Duration::from_secs(3602));
+        // The wall clock was set back meanwhile.
+        let set_back = Moment {
+            monotonic: then.monotonic + Duration::from_secs(2),
+            wall: then.wall - Duration::from_secs(3600),
+        };
+        assert_eq!(set_back.since(then), Duration::from_secs(2));
     }
 
     #[tokio::test]

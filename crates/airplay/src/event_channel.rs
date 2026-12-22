@@ -14,6 +14,11 @@
 //! sends `pyatv-www/0.18.0` here), then `Content-Length: 0`, `Audio-Latency: 0`,
 //! the echoed `Server` and `CSeq` if present, and an empty line. On unparseable data
 //! the buffered bytes are dropped (pyatv would spin on them forever).
+//!
+//! WinPods acts on none of the commands, but logs the telling ones ([`CommandLog`]):
+//! remote control commands (someone pressed pause on the speaker or in the Home app)
+//! and changes of the status flags. They show what happened before a receiver ended a
+//! session.
 
 use std::future::Future;
 use std::net::SocketAddrV4;
@@ -24,10 +29,11 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::hap::{CipherKeys, hap_pair};
 use crate::rtsp::{IncomingRequest, parse_request};
+use crate::types::STATUS_IN_USE;
 
 /// `Server` header we send when the receiver's request has none.
 pub const DEFAULT_SERVER: &str = concat!("WinPods/", env!("CARGO_PKG_VERSION"));
@@ -56,10 +62,14 @@ pub fn format_reply(request: &IncomingRequest, default_server: &str) -> Vec<u8> 
     out.into_bytes()
 }
 
-/// Consume every complete request at the front of `buffer` and return one
-/// plaintext reply per request (`EventChannel.handle_received`). An incomplete
-/// request stays buffered; unparseable data is logged and discarded.
-pub fn handle_received(buffer: &mut Vec<u8>, default_server: &str) -> Vec<Vec<u8>> {
+/// Consume every complete request at the front of `buffer`, hand each to `seen` and
+/// return one plaintext reply per request (`EventChannel.handle_received`). An
+/// incomplete request stays buffered; unparseable data is logged and discarded.
+pub fn handle_received(
+    buffer: &mut Vec<u8>,
+    default_server: &str,
+    mut seen: impl FnMut(&IncomingRequest),
+) -> Vec<Vec<u8>> {
     let mut replies = Vec::new();
     while !buffer.is_empty() {
         match parse_request(buffer) {
@@ -71,6 +81,7 @@ pub fn handle_received(buffer: &mut Vec<u8>, default_server: &str) -> Vec<Vec<u8
                     len = request.body.len(),
                     "event channel request"
                 );
+                seen(&request);
                 replies.push(format_reply(&request, default_server));
             }
             Ok(None) => break,
@@ -85,6 +96,47 @@ pub fn handle_received(buffer: &mut Vec<u8>, default_server: &str) -> Vec<Vec<u8
         }
     }
     replies
+}
+
+/// Picks what is worth a log line out of the receiver's commands.
+#[derive(Debug, Default)]
+struct CommandLog {
+    /// `statusFlags` of the last `updateInfo`.
+    status: Option<u64>,
+}
+
+impl CommandLog {
+    /// The line for one request, if it says something new. The routine `updateInfo`
+    /// (~2 KB, name and network addresses included) only counts when its status flags
+    /// changed; its other contents never reach the log.
+    fn line(&mut self, request: &IncomingRequest) -> Option<String> {
+        let body = plist::Value::from_reader(std::io::Cursor::new(&request.body)).ok()?;
+        let command = body.as_dictionary()?;
+        let value = command.get("value");
+        match command.get("type")?.as_string()? {
+            "updateInfo" => {
+                let status = value?
+                    .as_dictionary()?
+                    .get("statusFlags")?
+                    .as_unsigned_integer()?;
+                let changed = self.status.replace(status) != Some(status);
+                changed.then(|| {
+                    let used = if status & STATUS_IN_USE != 0 {
+                        "in use"
+                    } else {
+                        "not in use"
+                    };
+                    format!("status flags {status:#x} ({used})")
+                })
+            }
+            "updateMRSupportedCommands" => None,
+            // "sendMediaRemoteCommand paus", for example.
+            kind => Some(match value.and_then(plist::Value::as_string) {
+                Some(value) => format!("{kind} {value}"),
+                None => kind.to_string(),
+            }),
+        }
+    }
 }
 
 /// Retry `connect` while it fails with `ConnectionRefused`, up to `attempts` tries
@@ -216,10 +268,11 @@ async fn run(mut stream: TcpStream, keys: CipherKeys, state: Arc<ChannelState>) 
     let (mut writer, mut reader) = hap_pair(&keys);
     let mut raw = vec![0u8; 16 * 1024];
     let mut plain = Vec::new();
+    let mut log = CommandLog::default();
     loop {
         let n = match stream.read(&mut raw).await {
             Ok(0) => {
-                debug!("event channel closed by the receiver");
+                info!("event channel closed by the receiver");
                 break;
             }
             Ok(n) => n,
@@ -232,7 +285,12 @@ async fn run(mut stream: TcpStream, keys: CipherKeys, state: Arc<ChannelState>) 
             warn!("event channel: {err}; closing it");
             break;
         }
-        for reply in handle_received(&mut plain, DEFAULT_SERVER) {
+        let replies = handle_received(&mut plain, DEFAULT_SERVER, |request| {
+            if let Some(line) = log.line(request) {
+                info!("receiver: {line}");
+            }
+        });
+        for reply in replies {
             let frames = match writer.encrypt(&reply) {
                 Ok(frames) => frames,
                 Err(err) => {
@@ -280,7 +338,7 @@ mod tests {
         for case in fx["cases"].as_array().unwrap() {
             let name = case["name"].as_str().unwrap();
             let mut buffer = unhex(&case["input"]);
-            let replies = handle_received(&mut buffer, PYATV_SERVER);
+            let replies = handle_received(&mut buffer, PYATV_SERVER, |_| {});
             assert_eq!(replies, hex_list(&case["responses"]), "{name}");
             assert_eq!(buffer, unhex(&case["buffer_after"]), "{name}");
         }
@@ -299,7 +357,7 @@ mod tests {
             for (chunk, want) in hex_list(chunks).iter().zip(expected) {
                 buffer.extend_from_slice(chunk);
                 assert_eq!(
-                    handle_received(&mut buffer, PYATV_SERVER),
+                    handle_received(&mut buffer, PYATV_SERVER, |_| {}),
                     hex_list(want),
                     "{name}"
                 );
@@ -313,7 +371,7 @@ mod tests {
         let fx = fixture();
         let case = &fx["cases"][0];
         let mut buffer = unhex(&case["input"]);
-        let replies = handle_received(&mut buffer, DEFAULT_SERVER);
+        let replies = handle_received(&mut buffer, DEFAULT_SERVER, |_| {});
         let expected = String::from_utf8(unhex(&case["responses"][0]))
             .unwrap()
             .replace(
@@ -326,12 +384,82 @@ mod tests {
     #[test]
     fn garbage_is_dropped_and_channel_recovers() {
         let mut buffer = b"\x00\x01garbage\r\n\r\n".to_vec();
-        assert!(handle_received(&mut buffer, DEFAULT_SERVER).is_empty());
+        assert!(handle_received(&mut buffer, DEFAULT_SERVER, |_| {}).is_empty());
         assert!(buffer.is_empty());
         buffer.extend_from_slice(b"POST /command RTSP/1.0\r\nCSeq: 9\r\n\r\n");
-        let replies = handle_received(&mut buffer, DEFAULT_SERVER);
+        let replies = handle_received(&mut buffer, DEFAULT_SERVER, |_| {});
         assert_eq!(replies.len(), 1);
         assert!(String::from_utf8_lossy(&replies[0]).ends_with("CSeq: 9\r\n\r\n"));
+    }
+
+    /// A `POST /command` with this body.
+    fn command(body: plist::Dictionary) -> Vec<u8> {
+        let mut plist = Vec::new();
+        plist::Value::Dictionary(body)
+            .to_writer_binary(&mut plist)
+            .unwrap();
+        let mut out = format!(
+            "POST /command RTSP/1.0\r\nContent-Length: {}\r\nCSeq: 3\r\n\r\n",
+            plist.len()
+        )
+        .into_bytes();
+        out.extend(plist);
+        out
+    }
+
+    fn remote_command(kind: &str, value: Option<&str>) -> Vec<u8> {
+        let mut body = plist::Dictionary::new();
+        body.insert("type".into(), kind.into());
+        if let Some(value) = value {
+            body.insert("value".into(), value.into());
+        }
+        command(body)
+    }
+
+    fn status(flags: u64) -> Vec<u8> {
+        let mut value = plist::Dictionary::new();
+        value.insert("name".into(), "Living Room".into());
+        value.insert("statusFlags".into(), flags.into());
+        let mut body = plist::Dictionary::new();
+        body.insert("type".into(), "updateInfo".into());
+        body.insert("value".into(), plist::Value::Dictionary(value));
+        command(body)
+    }
+
+    #[test]
+    fn telling_commands_are_logged_once_and_routine_ones_are_not() {
+        let mut log = CommandLog::default();
+        let mut lines = |mut bytes: Vec<u8>| {
+            let mut lines = Vec::new();
+            handle_received(&mut bytes, DEFAULT_SERVER, |r| lines.extend(log.line(r)));
+            assert!(bytes.is_empty());
+            lines
+        };
+        // What a HomePod mini sent while it was streamed to (fixture): the first
+        // updateInfo tells the status, the same again and the rest are routine.
+        let fx = fixture();
+        let real = unhex(&fx["cases"][1]["input"]);
+        assert_eq!(lines(real.clone()), ["status flags 0x1a0404 (in use)"]);
+        assert!(lines(real).is_empty());
+
+        // The session ends.
+        assert_eq!(
+            lines(status(0x8_0404)),
+            ["status flags 0x80404 (not in use)"]
+        );
+        assert!(lines(status(0x8_0404)).is_empty());
+        // Paused on the speaker or from the Home app.
+        assert_eq!(
+            lines(remote_command("sendMediaRemoteCommand", Some("paus"))),
+            ["sendMediaRemoteCommand paus"]
+        );
+        // Something this version has never seen.
+        assert_eq!(
+            lines(remote_command("somethingNew", None)),
+            ["somethingNew"]
+        );
+        // Not a command at all.
+        assert!(lines(b"POST /command RTSP/1.0\r\nCSeq: 9\r\n\r\n".to_vec()).is_empty());
     }
 
     #[tokio::test]

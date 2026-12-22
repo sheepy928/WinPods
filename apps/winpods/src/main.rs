@@ -286,6 +286,7 @@ fn engine_settings(config: &Config) -> EngineSettings {
         // HomePods reject SETUP (400) when we cannot listen on UDP 319/320, so report
         // the busy ports clearly instead of trying the dynamic-port fallback.
         require_standard_ptp_ports: true,
+        yield_speaker: config.yield_speaker,
     }
 }
 
@@ -447,5 +448,11 @@ mod tests {
         assert_eq!(s.timing, TimingProtocol::Ntp);
         assert_eq!(s.codec, Codec::Pcm);
         assert!(s.capture.is_default());
+        assert!(s.yield_speaker);
+        let config = Config {
+            yield_speaker: false,
+            ..Config::default()
+        };
+        assert!(!engine_settings(&config).yield_speaker);
     }
 }

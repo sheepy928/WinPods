@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use winpods_airplay::types::{DEFAULT_RENDER_MS, MAX_LATENCY_MS, MIN_LATENCY_MS};
 use winpods_app::schedule::{self, Schedule};
 use winpods_engine::{
-    CaptureSelection, Codec, DeviceInfo, DeviceKind, ScanResult, ScanState, Snapshot, State,
-    TimingProtocol,
+    CaptureSelection, Codec, DeviceInfo, DeviceKind, EndedBy, ScanResult, ScanState, Snapshot,
+    State, TimingProtocol,
 };
 
 /// Application name used in titles and the tray tooltip.
@@ -147,6 +147,7 @@ pub fn status_text(snap: &Snapshot, has_address: bool) -> String {
     match snap.state {
         State::Streaming => format!("Streaming · {}", latency_label(snap.latency_ms)),
         State::Connecting => "Connecting…".to_string(),
+        State::Reconnecting if snap.checking => "Checking the speaker…".to_string(),
         State::Reconnecting => {
             let seconds = snap.retry_in_s.max(0.0).ceil() as u32;
             if seconds > 0 {
@@ -234,9 +235,11 @@ pub const NO_ADDRESS_HINT: &str =
 
 /// The line under the speaker card: the engine's error while it is in `Error` or
 /// `Reconnecting`, else [`NO_ADDRESS_HINT`] when Connect was pressed without an
-/// address, else nothing.
+/// address, else nothing. Not while the engine is checking who ended the stream: that
+/// may well turn out to be no error at all.
 pub fn error_line(snap: &Snapshot, no_address_hint: bool) -> String {
     let engine_error = match snap.state {
+        State::Reconnecting if snap.checking => "",
         State::Error | State::Reconnecting => snap.error.trim(),
         _ => capture_problem(snap).unwrap_or(""),
     };
@@ -247,6 +250,19 @@ pub fn error_line(snap: &Snapshot, no_address_hint: bool) -> String {
     } else {
         String::new()
     }
+}
+
+/// Why WinPods turned itself off and what to do about it, for the line under the speaker
+/// card; empty when it did not, and once a connection is wanted again.
+pub fn notice_line(snap: &Snapshot, wants: bool) -> String {
+    let (Some(by), false) = (snap.ended_by, wants) else {
+        return String::new();
+    };
+    let hint = match by {
+        EndedBy::OtherDevice => "Turn the switch on to take it back.",
+        EndedBy::Speaker => "Turn the switch on to reconnect.",
+    };
+    format!("{}. {hint}", by.text())
 }
 
 /// The snapshot as the card and the tray show it. The engine's `Error` state only means
@@ -379,7 +395,10 @@ pub fn tray_tooltip(snap: &Snapshot, speaker: &str) -> String {
             format!("Error: {}", snap.error.trim())
         }
         State::Error => "Error".to_string(),
-        State::Disconnected => "Disconnected".to_string(),
+        State::Disconnected => match snap.ended_by {
+            Some(by) => format!("Off: {}", by.text()),
+            None => "Disconnected".to_string(),
+        },
     };
     // Tooltips are single-line in the notification area.
     let line = format!("{APP_NAME} - {detail}").replace(['\r', '\n'], " ");
@@ -1215,6 +1234,54 @@ mod tests {
         assert_eq!(error_line(&snap, false), "");
         snap.state = State::Streaming;
         assert_eq!(error_line(&snap, true), NO_ADDRESS_HINT);
+    }
+
+    #[test]
+    fn a_takeover_is_explained_and_is_not_an_error() {
+        // The speaker closed the connection; nothing is known yet.
+        let mut snap = Snapshot {
+            state: State::Reconnecting,
+            checking: true,
+            error: "receiver closed the connection".into(),
+            ..Snapshot::default()
+        };
+        assert_eq!(status_text(&snap, true), "Checking the speaker…");
+        assert_eq!(error_line(&snap, false), "");
+        assert_eq!(notice_line(&snap, true), "");
+        assert_eq!(
+            tray_tooltip(&snap, "Living Room"),
+            "WinPods - Checking the speaker…"
+        );
+
+        // A dropout after all.
+        snap.checking = false;
+        snap.retry_in_s = 2.0;
+        assert_eq!(status_text(&snap, true), "Reconnecting in 2 s");
+        assert_eq!(error_line(&snap, false), "receiver closed the connection");
+
+        // Taken over: off, with the reason.
+        let mut snap = Snapshot {
+            ended_by: Some(EndedBy::OtherDevice),
+            ..Snapshot::default()
+        };
+        assert_eq!(status_text(&snap, true), "Disconnected");
+        assert_eq!(status_kind(&snap), StatusKind::Idle);
+        assert_eq!(error_line(&snap, false), "");
+        assert_eq!(
+            notice_line(&snap, false),
+            "Another device took over the speaker. Turn the switch on to take it back."
+        );
+        assert_eq!(
+            tray_tooltip(&snap, "Living Room"),
+            "WinPods - Off: Another device took over the speaker"
+        );
+        snap.ended_by = Some(EndedBy::Speaker);
+        assert_eq!(
+            notice_line(&snap, false),
+            "The speaker ended the connection. Turn the switch on to reconnect."
+        );
+        // Gone as soon as the user turns it on, before the engine has caught up.
+        assert_eq!(notice_line(&snap, true), "");
     }
 
     #[test]

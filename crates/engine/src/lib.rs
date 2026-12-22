@@ -7,7 +7,12 @@
 pub mod connect;
 pub mod scan;
 pub mod supervisor;
+mod takeover;
 pub mod types;
+
+#[cfg(test)]
+#[path = "../../airplay/tests/support/mod.rs"]
+mod mock_receiver;
 
 pub use supervisor::EngineHandle;
 pub use types::*;

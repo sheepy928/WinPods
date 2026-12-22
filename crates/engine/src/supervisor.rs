@@ -15,6 +15,9 @@
 //!   2/3/5/10/20/30 s on failure. The loop keeps handling commands while the task
 //!   runs: Disconnect, Quit and setting changes cancel it (a session that already
 //!   exists still gets its TEARDOWN), Find starts at once;
+//! * when the receiver itself closed the connection, the engine first finds out whether
+//!   it was taken over or stopped ([`crate::takeover`]) and then stays disconnected, as
+//!   after a Disconnect, instead of taking the speaker back;
 //! * volume changes go to a per-stream worker that sends only the newest value, so
 //!   a receiver that stops answering never holds up the loop;
 //! * a [`Snapshot`] is published through an `ArcSwap` for the UI/CLI.
@@ -49,8 +52,9 @@ use crate::connect::{
     self, Canceller, ConnectError, ConnectOutcome, ConnectRequest, Connected, PtpSlot,
 };
 use crate::scan;
+use crate::takeover::{self, Check};
 use crate::types::{
-    CaptureSelection, Command, EngineApi, EngineSettings, ScanState, Snapshot, State,
+    CaptureSelection, Command, EndedBy, EngineApi, EngineSettings, ScanState, Snapshot, State,
 };
 
 const BACKOFF_SECS: [u64; 6] = [2, 3, 5, 10, 20, 30];
@@ -380,6 +384,12 @@ struct Engine {
     want_connected: bool,
     stream: Option<Stream>,
     connecting: Option<ConnectJob>,
+    /// Finding out whether to reconnect after the receiver closed the connection.
+    check: Option<Check>,
+    check_plan: takeover::Plan,
+    /// Why the engine stays off since then, and how often it did.
+    ended_by: Option<EndedBy>,
+    yields: u64,
     ptp_slot: PtpSlot,
     receiver: Option<ReceiverInfo>,
     restart_stream: bool,
@@ -401,6 +411,13 @@ struct Engine {
 async fn join_connect(slot: &mut Option<ConnectJob>) -> Result<ConnectOutcome, JoinError> {
     match slot {
         Some(job) => (&mut job.task).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn join_check(slot: &mut Option<Check>) -> Result<Option<EndedBy>, JoinError> {
+    match slot {
+        Some(check) => check.verdict().await,
         None => std::future::pending().await,
     }
 }
@@ -462,6 +479,10 @@ impl Engine {
             want_connected: false,
             stream: None,
             connecting: None,
+            check: None,
+            check_plan: takeover::Plan::default(),
+            ended_by: None,
+            yields: 0,
             ptp_slot: Arc::new(Mutex::new(Weak::new())),
             receiver: None,
             restart_stream: false,
@@ -492,6 +513,10 @@ impl Engine {
                         self.finish_connect(job, joined).await;
                     }
                 }
+                joined = join_check(&mut self.check) => {
+                    self.check = None;
+                    self.finish_check(joined);
+                }
                 joined = join_capture(&mut self.capture_task) => {
                     self.capture_task = None;
                     self.finish_capture(joined);
@@ -517,6 +542,7 @@ impl Engine {
     /// capture, all within [`SHUTDOWN_WAIT`].
     async fn shut_down(&mut self) {
         info!("engine shutting down");
+        self.check = None;
         if let Some(mut job) = self.connecting.take() {
             job.cancel();
             match tokio::time::timeout(CONNECT_CANCEL_WAIT, &mut job.task).await {
@@ -561,6 +587,7 @@ impl Engine {
                 self.want_connected = true;
                 self.failures = 0;
                 self.retry_at = None;
+                self.forget_end();
                 if self.state == State::Error {
                     self.state = State::Disconnected;
                 }
@@ -570,6 +597,7 @@ impl Engine {
                 self.last_error.clear();
                 self.capture_error.clear();
                 self.cancel_connect();
+                self.forget_end();
             }
             Command::SetLatency(ms) => {
                 let ms = ms.clamp(
@@ -594,6 +622,7 @@ impl Engine {
                     self.settings.device_ip = ip;
                     self.receiver = None;
                     self.discovered_name = None;
+                    self.forget_end(); // it was the other speaker's
                     self.stream_settings_changed();
                 }
                 // The only permanent error is "no speaker address"; an address
@@ -621,6 +650,12 @@ impl Engine {
                     self.stream_settings_changed();
                 }
             }
+            Command::SetYieldSpeaker(on) => {
+                self.settings.yield_speaker = on;
+                if !on {
+                    self.check = None; // reconnect whoever has it
+                }
+            }
             Command::RefreshDevices => self.refresh_devices(),
             Command::Scan => self.start_scan(),
             Command::Shutdown => self.shutdown = true,
@@ -633,6 +668,12 @@ impl Engine {
         self.restart_stream = true;
         self.failures = 0;
         self.retry_at = None;
+    }
+
+    /// The user decided anew: who ended the last stream no longer matters.
+    fn forget_end(&mut self) {
+        self.check = None;
+        self.ended_by = None;
     }
 
     fn cancel_connect(&mut self) {
@@ -880,6 +921,8 @@ impl Engine {
                 .session
                 .end_reason()
                 .or_else(|| stream.handle.end_reason());
+            let closed_by_receiver = stream.session.closed_by_receiver();
+            let address = stream.params.receiver;
             if self.restart_stream {
                 info!("restarting stream (settings changed)");
                 self.restart_stream = false;
@@ -888,12 +931,24 @@ impl Engine {
                 warn!("stream ended: {reason}");
                 self.last_error = reason;
                 self.stop_stream().await;
-                self.schedule_retry();
+                match closed_by_receiver {
+                    Some(silent) if self.settings.yield_speaker => {
+                        self.check = Some(Check::start(address, silent, self.check_plan));
+                        self.state = State::Reconnecting;
+                    }
+                    _ => self.schedule_retry(),
+                }
                 return;
             } else {
                 self.state = State::Streaming;
                 return;
             }
+        }
+
+        if self.check.is_some() {
+            // Settings changed meanwhile apply to the connection that may follow.
+            self.state = State::Reconnecting;
+            return;
         }
 
         if self.retry_at.is_some_and(|t| Instant::now() < t) {
@@ -1041,6 +1096,24 @@ impl Engine {
         self.retry_at = None;
     }
 
+    /// The answer to [`Check`]: leave the speaker alone, or bring the stream back.
+    fn finish_check(&mut self, verdict: Result<Option<EndedBy>, JoinError>) {
+        match verdict {
+            Ok(Some(by)) => {
+                info!("{}; staying off until the next Connect", by.text());
+                self.want_connected = false;
+                self.last_error.clear();
+                self.ended_by = Some(by);
+                self.yields += 1;
+            }
+            Ok(None) => self.schedule_retry(),
+            Err(err) => {
+                warn!("asking the receiver failed: {err}");
+                self.schedule_retry();
+            }
+        }
+    }
+
     fn schedule_retry(&mut self) {
         let delay = BACKOFF_SECS[self.failures.min(BACKOFF_SECS.len() - 1)];
         self.failures += 1;
@@ -1112,6 +1185,9 @@ impl Engine {
                 .filter(|_| self.state == State::Reconnecting)
                 .map(|t| t.saturating_duration_since(Instant::now()).as_secs_f32())
                 .unwrap_or(0.0),
+            checking: self.check.is_some(),
+            ended_by: self.ended_by,
+            yields: self.yields,
             device_ip: self.settings.device_ip.clone(),
             device_name: self
                 .receiver
@@ -1210,6 +1286,9 @@ pub fn capture_selection(name: &str, id: Option<String>) -> CaptureSelection {
 }
 
 #[cfg(test)]
+mod takeover_tests;
+
+#[cfg(test)]
 mod tests {
     //! Engine behaviour against loopback mocks only: receivers on 127.0.0.1 that
     //! hang or hang up, and the generated test tone as the source (nothing is
@@ -1221,7 +1300,9 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use winpods_airplay::{Codec, TimingProtocol};
 
-    fn settings(ip: &str, timing: TimingProtocol) -> EngineSettings {
+    use crate::mock_receiver::receiver_info;
+
+    pub(super) fn settings(ip: &str, timing: TimingProtocol) -> EngineSettings {
         EngineSettings {
             device_ip: ip.to_string(),
             latency_ms: 100,
@@ -1234,22 +1315,7 @@ mod tests {
             test_tone: true,
             drop_every: None,
             require_standard_ptp_ports: true,
-        }
-    }
-
-    fn receiver_at(port: u16) -> ReceiverInfo {
-        ReceiverInfo {
-            name: "Mock Speaker".into(),
-            model: "AudioAccessory5,1".into(),
-            address: Ipv4Addr::LOCALHOST,
-            raop_port: port,
-            features: 0x3C35_4BD0_4A7F_CA00,
-            metadata_types: vec![0, 1, 2],
-            encryption_types: vec![0, 3, 5],
-            receiver_ids: vec!["0A0A0A0A-0000-4000-8000-000000000001".into()],
-            requires_password: false,
-            raop_txt: Vec::new(),
-            airplay_txt: Vec::new(),
+            yield_speaker: true,
         }
     }
 
@@ -1300,7 +1366,11 @@ mod tests {
     }
 
     /// Poll `done` until it holds; returns how long that took.
-    fn wait_until(what: &str, limit: Duration, mut done: impl FnMut() -> bool) -> Duration {
+    pub(super) fn wait_until(
+        what: &str,
+        limit: Duration,
+        mut done: impl FnMut() -> bool,
+    ) -> Duration {
         let started = Instant::now();
         while !done() {
             assert!(started.elapsed() < limit, "timed out waiting for {what}");
@@ -1323,7 +1393,7 @@ mod tests {
         let mock = MockReceiver::start(false);
         let engine = engine_for(
             settings("127.0.0.1", TimingProtocol::Ntp),
-            Some(receiver_at(mock.port)),
+            Some(receiver_info(mock.port)),
         );
         engine.send(Command::Connect);
         wait_until("the RTSP connection", Duration::from_secs(5), || {
@@ -1364,7 +1434,7 @@ mod tests {
         let mock = MockReceiver::start(false);
         let engine = engine_for(
             settings("127.0.0.1", TimingProtocol::Ntp),
-            Some(receiver_at(mock.port)),
+            Some(receiver_info(mock.port)),
         );
         engine.send(Command::Connect);
         wait_until("the RTSP connection", Duration::from_secs(5), || {
@@ -1385,7 +1455,7 @@ mod tests {
         let mock = MockReceiver::start(true);
         let engine = engine_for(
             settings("127.0.0.1", TimingProtocol::Ntp),
-            Some(receiver_at(mock.port)),
+            Some(receiver_info(mock.port)),
         );
         engine.send(Command::Connect);
         wait_until("the failed attempt", Duration::from_secs(5), || {
@@ -1419,7 +1489,7 @@ mod tests {
         let mock = MockReceiver::start(false);
         let engine = engine_for(
             settings("127.0.0.1", TimingProtocol::Ptp),
-            Some(receiver_at(mock.port)),
+            Some(receiver_info(mock.port)),
         );
         engine.send(Command::Connect);
         wait_until("the failed attempt", Duration::from_secs(5), || {
@@ -1459,7 +1529,7 @@ mod tests {
         (engine, snapshot)
     }
 
-    fn test_runtime() -> tokio::runtime::Runtime {
+    pub(super) fn test_runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

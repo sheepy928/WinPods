@@ -438,6 +438,9 @@ struct UiState {
     shown: bool,
     /// The user's intent: keep a connection up (drives the Connect switch).
     wants: bool,
+    /// `Snapshot::yields` as last seen: when it goes up, the engine has turned the
+    /// connection off by itself and the switch follows.
+    yields: u64,
     /// Connect was pressed before a speaker address was set: show how to set one
     /// (cleared once an address is set or the connection is switched off).
     no_address_hint: bool,
@@ -603,6 +606,7 @@ impl Controller {
                 config,
                 shown: false,
                 wants: false,
+                yields: 0,
                 no_address_hint: false,
                 quitting: false,
                 last_snapshot: None,
@@ -662,6 +666,7 @@ impl Controller {
         ));
 
         app.set_speaker_ip(shared(&config.device_ip));
+        app.set_yield_speaker(config.yield_speaker);
         app.set_start_with_windows(config.start_with_windows);
         app.set_start_minimized(config.start_minimized);
         app.set_auto_connect(config.auto_connect);
@@ -785,6 +790,12 @@ impl Controller {
         app.on_speaker_ip_accepted(|text| with_controller(|c| c.speaker_ip_accepted(&text)));
         app.on_find_speakers(|| with_controller(|c| c.find_speakers()));
         app.on_scan_result_chosen(|index| with_controller(|c| c.scan_result_chosen(index)));
+        app.on_yield_speaker_toggled(|on| {
+            with_controller(|c| {
+                c.edit_config(|config| config.yield_speaker = on);
+                c.engine.send(Command::SetYieldSpeaker(on));
+            })
+        });
         app.on_start_with_windows_toggled(|on| with_controller(|c| c.set_start_with_windows(on)));
         app.on_use_this_copy(|| with_controller(|c| c.use_this_copy()));
         app.on_start_minimized_toggled(|on| {
@@ -1120,8 +1131,11 @@ impl Controller {
             let mut s = self.state.borrow_mut();
             s.last_snapshot = Some(Arc::clone(snap));
             // The engine gives up (and stays in Error) when there is no address to
-            // connect to; checked on every snapshot, not only on state transitions.
-            let wants_changed = s.wants && view::engine_gave_up(snap, &s.config.device_ip);
+            // connect to; checked on every snapshot, not only on state transitions. It
+            // also turns itself off when the speaker was taken over: that counts once.
+            let yielded = std::mem::replace(&mut s.yields, snap.yields) != snap.yields;
+            let gave_up = view::engine_gave_up(snap, &s.config.device_ip);
+            let wants_changed = s.wants && (yielded || gave_up);
             if wants_changed {
                 s.wants = false;
             }
@@ -1213,6 +1227,8 @@ impl Controller {
         self.set_wants(possible);
         self.state.borrow_mut().no_address_hint = on && !possible;
         if possible {
+            // Whatever the engine did before this click is settled by it.
+            self.state.borrow_mut().yields = self.engine.snapshot().yields;
             self.engine.send(Command::Connect);
         } else if !on {
             self.engine.send(Command::Disconnect);
@@ -1310,11 +1326,12 @@ impl Controller {
         }
     }
 
-    /// Status pill, what the schedule does next, and the line under the speaker card
-    /// (engine error or the address hint), from the last snapshot as presented (a stale
-    /// "no address" error is shown as Disconnected once an address is set).
+    /// Status pill, what the schedule does next, and the lines under the speaker card
+    /// (engine error or the address hint; why WinPods turned itself off), from the last
+    /// snapshot as presented (a stale "no address" error is shown as Disconnected once
+    /// an address is set).
     fn refresh_status(&self) {
-        let (text, kind, error, note) = {
+        let (text, kind, error, notice, note) = {
             let s = self.state.borrow();
             let raw = s
                 .last_snapshot
@@ -1326,6 +1343,7 @@ impl Controller {
                 view::status_text(&snap, has_address),
                 view::status_kind(&snap),
                 view::error_line(&snap, s.no_address_hint),
+                view::notice_line(&snap, s.wants),
                 view::schedule_note(s.schedule.schedule(), s.wants),
             )
         };
@@ -1333,6 +1351,7 @@ impl Controller {
         app.set_status_text(shared(text));
         app.set_status_kind(ui_status_kind(kind));
         app.set_error_text(shared(error));
+        app.set_notice_text(shared(notice));
         app.set_schedule_note(shared(note));
     }
 
@@ -2104,6 +2123,157 @@ mod tests {
         );
         assert!(shown_rx.try_recv().is_err());
         // The parked thread ends with the test process, as the listener does in the app.
+    }
+
+    /// The whole window and its controller against a scripted engine (headless: software
+    /// renderer, no screen, no tray; demo mode, so nothing is saved).
+    mod takeover {
+        use std::rc::Rc;
+
+        use slint::PlatformError;
+        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+        use slint::platform::{Platform, WindowAdapter};
+        use winpods_engine::{EndedBy, State};
+
+        use super::*;
+
+        struct HeadlessPlatform(Rc<MinimalSoftwareWindow>);
+
+        impl Platform for HeadlessPlatform {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+                Ok(self.0.clone())
+            }
+        }
+
+        /// Shows the snapshot it was given and remembers the commands.
+        #[derive(Default)]
+        struct ScriptedEngine {
+            snapshot: Mutex<Arc<Snapshot>>,
+            sent: Mutex<Vec<Command>>,
+        }
+
+        impl EngineApi for ScriptedEngine {
+            fn send(&self, command: Command) {
+                self.sent.lock().unwrap().push(command);
+            }
+            fn snapshot(&self) -> Arc<Snapshot> {
+                Arc::clone(&self.snapshot.lock().unwrap())
+            }
+            fn peak(&self) -> f32 {
+                0.0
+            }
+        }
+
+        impl ScriptedEngine {
+            /// Publish a state (always a new `Arc`, as the engine does).
+            fn publish(&self, state: State, ended_by: Option<EndedBy>, yields: u64) {
+                *self.snapshot.lock().unwrap() = Arc::new(Snapshot {
+                    state,
+                    ended_by,
+                    yields,
+                    device_ip: "192.0.2.1".into(),
+                    ..Snapshot::default()
+                });
+            }
+            fn take_sent(&self) -> Vec<Command> {
+                std::mem::take(&mut *self.sent.lock().unwrap())
+            }
+        }
+
+        fn controller(engine: &Arc<ScriptedEngine>) -> Rc<Controller> {
+            let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+            slint::platform::set_platform(Box::new(HeadlessPlatform(window)))
+                .expect("a fresh test thread has no Slint platform yet");
+            let context = UiContext {
+                engine: engine.clone(),
+                config: Config::default(),
+                start_hidden: false,
+                resume_connection: false,
+                instance: None,
+                updater: None,
+                version: "0.0.0".into(),
+                updated_from: None,
+                shutdown: Box::new(|| {}),
+                demo: true,
+            };
+            Controller::new(MainWindow::new().unwrap(), context, RunOptions::default())
+        }
+
+        #[test]
+        fn the_switch_goes_off_once_per_takeover_and_obeys_the_user() {
+            let engine = Arc::new(ScriptedEngine::default());
+            engine.publish(State::Disconnected, None, 0);
+            let c = controller(&engine);
+            let poll = || c.apply_snapshot(&engine.snapshot());
+            let app = c.app();
+
+            c.set_connection(true);
+            engine.publish(State::Streaming, None, 0);
+            poll();
+            assert!(app.get_connect_on());
+            assert_eq!(app.get_notice_text(), "");
+            assert_eq!(engine.take_sent(), [Command::Connect]);
+
+            // Taken over: the switch goes off and the card says why. Nothing is sent to
+            // the engine (a Disconnect would make it forget the reason).
+            engine.publish(State::Disconnected, Some(EndedBy::OtherDevice), 1);
+            poll();
+            assert!(!app.get_connect_on());
+            assert_eq!(app.get_status_text(), "Disconnected");
+            assert!(
+                app.get_notice_text()
+                    .starts_with("Another device took over")
+            );
+            assert_eq!(app.get_error_text(), "");
+            let tray = c.tray_model();
+            assert!(!tray.connected);
+            assert!(tray.tooltip.contains("Another device took over"));
+            assert_eq!(engine.take_sent(), []);
+
+            // The user turns it on again. A snapshot from before the engine got to it
+            // must not turn it off.
+            c.set_connection(true);
+            assert_eq!(app.get_notice_text(), "");
+            engine.publish(State::Disconnected, Some(EndedBy::OtherDevice), 1);
+            poll();
+            assert!(app.get_connect_on());
+            assert_eq!(app.get_notice_text(), "");
+            engine.publish(State::Streaming, None, 1);
+            poll();
+            assert!(app.get_connect_on());
+            assert_eq!(engine.take_sent(), [Command::Connect]);
+
+            // The next one counts again.
+            engine.publish(State::Disconnected, Some(EndedBy::Speaker), 2);
+            poll();
+            assert!(!app.get_connect_on());
+            assert!(app.get_notice_text().starts_with("The speaker ended"));
+
+            // Taken over and turned on again before the window had seen it.
+            c.set_connection(true);
+            engine.publish(State::Streaming, None, 2);
+            poll();
+            engine.publish(State::Disconnected, Some(EndedBy::OtherDevice), 3);
+            c.set_connection(false);
+            c.set_connection(true);
+            poll();
+            assert!(app.get_connect_on());
+        }
+
+        #[test]
+        fn the_setting_reaches_the_engine_and_the_config() {
+            let engine = Arc::new(ScriptedEngine::default());
+            let c = controller(&engine);
+            CONTROLLER.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&c)));
+            assert!(c.app().get_yield_speaker(), "on by default");
+            c.app().invoke_yield_speaker_toggled(false);
+            assert_eq!(engine.take_sent(), [Command::SetYieldSpeaker(false)]);
+            assert!(!c.state.borrow().config.yield_speaker);
+            c.app().invoke_yield_speaker_toggled(true);
+            assert_eq!(engine.take_sent(), [Command::SetYieldSpeaker(true)]);
+            assert!(c.state.borrow().config.yield_speaker);
+            CONTROLLER.with(|slot| slot.borrow_mut().take());
+        }
     }
 
     #[test]

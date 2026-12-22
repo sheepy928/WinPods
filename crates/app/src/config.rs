@@ -65,6 +65,9 @@ pub struct Config {
     pub schedule_on_enabled: bool,
     /// Local time of day, "HH:MM" (24-hour).
     pub schedule_on_time: String,
+    /// Stay off when another device takes the speaker over or the speaker ends the
+    /// connection (the Home app, Siri), instead of taking it back.
+    pub yield_speaker: bool,
 }
 
 impl Default for Config {
@@ -93,6 +96,7 @@ impl Default for Config {
             schedule_off_time: schedule::DEFAULT_OFF_TIME.to_string(),
             schedule_on_enabled: false,
             schedule_on_time: schedule::DEFAULT_ON_TIME.to_string(),
+            yield_speaker: true,
         }
     }
 }
@@ -346,6 +350,8 @@ mod tests {
         assert_eq!(c.schedule_off_time, "00:00");
         assert_eq!(c.schedule_on_time, "07:00");
         assert_eq!((c.schedule_off_minute(), c.schedule_on_minute()), (0, 420));
+        // Another device may take the speaker unless the user says otherwise.
+        assert!(c.yield_speaker);
     }
 
     #[test]
@@ -389,6 +395,7 @@ mod tests {
         // keys new in 0.2 keep their defaults
         assert_eq!(c.renderer, "auto");
         assert!(c.auto_update);
+        assert!(c.yield_speaker);
     }
 
     #[test]

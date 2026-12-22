@@ -166,6 +166,12 @@ export component MainPage inherits Rectangle {
                     font-size: Theme.caption;
                     wrap: word-wrap;
                 }
+                if App.notice-text != "": Text {
+                    text: App.notice-text;
+                    color: Theme.text-secondary;
+                    font-size: Theme.caption;
+                    wrap: word-wrap;
+                }
                 HorizontalLayout {
                     spacing: 12px;
                     Text {

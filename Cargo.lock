@@ -7118,9 +7118,16 @@ name = "winpods-engine"
 version = "0.2.3"
 dependencies = [
  "arc-swap",
+ "getrandom 0.3.4",
+ "hex",
  "mdns-sd",
+ "num-bigint",
  "parking_lot",
+ "plist",
  "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "socket2",
  "thiserror 2.0.21",
  "tokio",
  "tracing",

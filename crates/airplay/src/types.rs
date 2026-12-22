@@ -67,6 +67,11 @@ impl Codec {
     }
 }
 
+/// Status flag bit 17 (`ReceiverSessionIsActive`; OwnTone calls it "receiver is busy"):
+/// some device has a session with the receiver. A HomePod mini shows 0x80404 when
+/// nobody uses it and 0x1a0404 while it is streamed to.
+pub const STATUS_IN_USE: u64 = 1 << 17;
+
 /// Clock protocol offered to an AirPlay 2 receiver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TimingProtocol {
@@ -132,6 +137,22 @@ impl ReceiverInfo {
     pub fn supports_text_metadata(&self) -> bool {
         self.metadata_types.contains(&0)
     }
+    /// Status flags the receiver advertised when it was looked up: TXT `flags` of its
+    /// AirPlay service, else `sf` of its RAOP service.
+    pub fn status_flags(&self) -> Option<u64> {
+        let flags = |txt: &[(String, String)], key: &str| {
+            txt.iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(key))
+                .and_then(|(_, value)| crate::mdns::parse_hex(value))
+        };
+        flags(&self.airplay_txt, "flags").or_else(|| flags(&self.raop_txt, "sf"))
+    }
+    /// Some device (this PC included) had a session with the receiver when it was
+    /// looked up ([`STATUS_IN_USE`]).
+    pub fn in_use(&self) -> bool {
+        self.status_flags()
+            .is_some_and(|flags| flags & STATUS_IN_USE != 0)
+    }
 }
 
 /// Everything the real-time runtime needs about a negotiated stream. Produced by
@@ -191,6 +212,43 @@ mod tests {
         assert_eq!(latency_frames(250), 11025);
         assert_eq!(latency_frames(2001), 88244); // 88244.1
         assert_eq!(latency_frames(5000), 220500);
+    }
+
+    #[test]
+    fn in_use_is_status_bit_17() {
+        let info = |airplay: &[(&str, &str)], raop: &[(&str, &str)]| {
+            let txt = |pairs: &[(&str, &str)]| {
+                pairs
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect()
+            };
+            ReceiverInfo {
+                name: "Living Room".into(),
+                model: "AudioAccessory5,1".into(),
+                address: Ipv4Addr::LOCALHOST,
+                raop_port: 7000,
+                features: 0,
+                metadata_types: Vec::new(),
+                encryption_types: Vec::new(),
+                receiver_ids: Vec::new(),
+                requires_password: false,
+                raop_txt: txt(raop),
+                airplay_txt: txt(airplay),
+            }
+        };
+        // Seen on a HomePod mini: idle, just connected, streaming.
+        assert!(!info(&[("flags", "0x80404")], &[("sf", "0x80404")]).in_use());
+        assert!(info(&[("flags", "0xa0404")], &[]).in_use());
+        let streaming = info(&[("flags", "0x1a0404")], &[("sf", "0x1a0404")]);
+        assert!(streaming.in_use());
+        assert_eq!(streaming.status_flags(), Some(0x1a_0404));
+        // The AirPlay service decides; RAOP is asked when it says nothing usable.
+        assert!(!info(&[("flags", "0x80404")], &[("sf", "0x1a0404")]).in_use());
+        assert!(info(&[], &[("SF", "0x1a0404")]).in_use());
+        assert!(info(&[("flags", "soon")], &[("sf", "0x1a0404")]).in_use());
+        assert_eq!(info(&[], &[]).status_flags(), None);
+        assert!(!info(&[], &[]).in_use());
     }
 
     #[test]

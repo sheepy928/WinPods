@@ -889,7 +889,7 @@ fn requires_password(service: &Service) -> bool {
 
 /// Python's `int(value, 16)` for flag words: optional `0x`, hex digits. Only the low
 /// 64 bits are kept (callers test single bits).
-fn parse_hex(value: &str) -> Option<u64> {
+pub(crate) fn parse_hex(value: &str) -> Option<u64> {
     let value = value.trim();
     let digits = value
         .strip_prefix("0x")
